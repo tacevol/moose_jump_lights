@@ -1,0 +1,20 @@
+(kicad_sch
+	(version 20231120)
+	(generator "eeschema")
+	(generator_version "8.0")
+	(uuid "191eea16-4178-455c-ab03-e9c333141cf1")
+	(paper "A4")
+	(title_block
+		(title "moose_jump_lights v2")
+		(date "2026-11-30")
+		(rev "0.1")
+		(comment 1 "nRF52840 (ISP1807) + LSM6DS3TR-C, drop-in for v2.2.0 board")
+		(comment 2 "See hw/v2/parts_and_pinmap.md")
+	)
+	(lib_symbols)
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+)
