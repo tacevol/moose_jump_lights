@@ -298,9 +298,8 @@ static ssize_t write_update(struct bt_conn *conn, const struct bt_gatt_attr *att
 static ssize_t read_build(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 			  void *buf, uint16_t len, uint16_t offset)
 {
-	static const char build[] = FW_BUILD_ID;
-
-	return bt_gatt_attr_read(conn, attr, buf, len, offset, build, sizeof(build) - 1);
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, fw_build_id,
+				 strlen(fw_build_id));
 }
 
 #define SETTING_CHRC(_uuid, _idx, _name, _cpf)                                   \

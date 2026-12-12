@@ -262,7 +262,7 @@ static void print_banner_on_connect(void)
 		       "send BOOTLOADER for the bootloader.\n"
 		       "BLE name \"%s\". Settings: brightness %u, accel %u..%u (0.1 m/s^2), "
 		       "smoothing %u%%, hue offset %u deg\n",
-		       FW_BUILD_ID, leds_on_ms, LONG_PRESS_MS, CONFIG_BT_DEVICE_NAME,
+		       fw_build_id, leds_on_ms, LONG_PRESS_MS, CONFIG_BT_DEVICE_NAME,
 		       cfg.brightness, cfg.accel_min, cfg.accel_max,
 		       cfg.smoothing, cfg.hue_offset);
 		print_peak();

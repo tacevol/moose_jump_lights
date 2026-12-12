@@ -31,8 +31,10 @@ void ble_report_accel(float filtered_mag);
 /* Publish the peak-capture stats (peak.h) to subscribed phones. */
 void ble_report_peak(void);
 
-/* Build ID shown on serial and readable over BLE, to tell builds apart. */
-#define FW_BUILD_ID __DATE__ " " __TIME__
+/* Build ID ("YYYY-MM-DD HH:MM:SS <git rev>"), shown on serial and readable
+ * over BLE. Generated on every build (build_id.cmake, src/build_id.c).
+ */
+extern const char fw_build_id[];
 
 /* Reboot into the bootloader: 0x57 = UF2 drive, 0xA8 = BLE update mode. */
 void reboot_to_bootloader(uint8_t magic);
