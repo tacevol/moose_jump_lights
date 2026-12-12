@@ -43,7 +43,7 @@ Coordinates are measured from the **USB end** of the board (0 mm) to the button 
 | J3 | Tag-Connect **TC2030** SWD footprint | Same as the old J3 | 1 | VDD, SWDIO, SWCLK, RESET, GND (+1 spare). |
 | S1 | Side-actuated SMD tact button | **4.66 × 4.50 × 1.58 mm, ~0.4 mm travel** (search LCSC/Digikey for side-push SMD tact switches near this size; match the 0.38 mm overhang and actuation height) | 1 | To a GPIO with internal pull-up, to GND. Wakes the nRF from System OFF; also used for mode change and long-press off. |
 | U5 | **TPS22916** (WCSP-4, 0.8 × 0.8 mm) or **TPS22917** (SOT-23-6) load switch | — | 1 | **New, required:** cuts LED power when "off". Each WS2812B draws ~0.5–1 mA even when dark, which would flatten the battery in ~2–4 weeks. A load switch is used instead of a bare P-FET because a 3.3 V GPIO can't fully turn off a P-FET whose source is at 4.2 V. |
-| LED1, LED2 | **WS2812B** or **SK6812** addressable RGB, 5050 | 5 × 5 × 1.6 mm | 2 | Same body size as the old LEDs. Chained LED1 → LED2; firmware unchanged from v1. |
+| LED1, LED2 | **WS2812B** addressable RGB, 5050 (confirmed: same part as v1) | 5 × 5 × 1.6 mm | 2 | Same body size as the old LEDs. Chained LED1 → LED2; firmware unchanged from v1. |
 | LED3 | Side-view indicator LED | **Same as the old LED3** | 1 | Charge indicator. VBUS → resistor → LED → BQ21040 CHG. |
 | R1, R2 | 5.1 kΩ (CC1/CC2) | 0402 | 2 | |
 | R3 | 33 Ω (LED data series) | 0402 | 1 | |
@@ -85,7 +85,7 @@ U1.VDD (REG0 output, set to 3.3 V) ── IMU (via GPIO power pin), I²C pull-up
 S1 button ── GPIO (pull-up) ── GND        (wakes from System OFF)
 ```
 
-- **No boost converter.** The old board boosted to ~5 V for its LEDs. WS2812B/SK6812 are rated down to ~3.5 V, so v2 runs them straight from the battery. They'll be slightly dimmer, mostly in blue, at the bottom of the charge. Firmware should treat ≈3.5 V as "empty" and switch to low-battery behavior.
+- **No boost converter.** The old board boosted to ~5 V for its LEDs. WS2812B is rated down to ~3.5 V, so v2 runs them straight from the battery. They'll be slightly dimmer, mostly in blue, at the bottom of the charge. Firmware should treat ≈3.5 V as "empty" and switch to low-battery behavior.
 - **⚠ REGOUT0 must be set to 3.3 V once** (it defaults to 1.8 V). Do it while flashing the bootloader over J3: `nrfjprog --memwr 0x10001304 --val 0xFFFFFFFD`, or have firmware write it on first boot and reset.
 - **Battery voltage** is read inside the chip on the SAADC VDDHDIV5 input, so no divider is needed.
 - **Soft power (no hard switch).** "Off" means the nRF is in System OFF (~0.4 µA, check the ISP1807 datasheet), the IMU is unpowered or in low-power wake-on-motion (tens of µA), and the LED load switch is open. Even at ~30 µA, a 600 mAh battery lasts more than a year in standby. For shipping or long storage, unplug J2. The battery's protection board also stops over-discharge.
