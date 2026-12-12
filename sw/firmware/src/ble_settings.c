@@ -1,0 +1,326 @@
+/*
+ * BLE settings service and flash storage for the light settings.
+ *
+ * One read/write characteristic per setting, each with a User Description
+ * (its name) and a Presentation Format (its units), so a generic BLE app such
+ * as nRF Connect for Mobile shows them by name. Values are little-endian
+ * unsigned integers. Writes outside the allowed range are rejected; accepted
+ * writes take effect immediately and are saved to flash.
+ */
+
+#include <string.h>
+
+#include <zephyr/kernel.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/settings/settings.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/printk.h>
+
+#include "light_settings.h"
+
+/* Defaults = v1 LED mode 3 */
+struct light_settings light_settings = {
+	.brightness = 255,
+	.accel_min = 50,   /* 5.0 m/s^2 */
+	.accel_max = 200,  /* 20.0 m/s^2 */
+	.smoothing = 10,   /* alpha 0.10 */
+	.hue_offset = 180,
+};
+
+/* ---------- Setting descriptions ---------- */
+
+struct setting {
+	const char *key; /* flash key, under "light/" */
+	void *ptr;
+	uint8_t size;    /* 1 or 2 bytes */
+	uint16_t min;
+	uint16_t max;
+};
+
+enum {
+	SET_BRIGHTNESS,
+	SET_ACCEL_MIN,
+	SET_ACCEL_MAX,
+	SET_SMOOTHING,
+	SET_HUE_OFFSET,
+	SET_COUNT,
+};
+
+static const struct setting settings_table[SET_COUNT] = {
+	[SET_BRIGHTNESS] = { "brightness", &light_settings.brightness, 1, 1, 255 },
+	[SET_ACCEL_MIN] = { "accel_min", &light_settings.accel_min, 2, 0, 1599 },
+	[SET_ACCEL_MAX] = { "accel_max", &light_settings.accel_max, 2, 1, 1600 },
+	[SET_SMOOTHING] = { "smoothing", &light_settings.smoothing, 1, 1, 100 },
+	[SET_HUE_OFFSET] = { "hue_offset", &light_settings.hue_offset, 2, 0, 359 },
+};
+
+static uint16_t setting_get(const struct setting *s)
+{
+	return s->size == 1 ? *(uint8_t *)s->ptr : *(uint16_t *)s->ptr;
+}
+
+static void setting_put(const struct setting *s, uint16_t v)
+{
+	if (s->size == 1) {
+		*(uint8_t *)s->ptr = (uint8_t)v;
+	} else {
+		*(uint16_t *)s->ptr = v;
+	}
+}
+
+/* ---------- Flash storage (Zephyr settings, NVS backend) ---------- */
+
+static int settings_set_cb(const char *key, size_t len,
+			   settings_read_cb read_cb, void *cb_arg)
+{
+	for (int i = 0; i < SET_COUNT; i++) {
+		const struct setting *s = &settings_table[i];
+		const char *next;
+
+		if (!settings_name_steq(key, s->key, &next) || next) {
+			continue;
+		}
+		if (len != s->size) {
+			return -EINVAL;
+		}
+
+		uint8_t raw[2] = { 0 };
+
+		if (read_cb(cb_arg, raw, len) != len) {
+			return -EIO;
+		}
+
+		uint16_t v = s->size == 1 ? raw[0] : sys_get_le16(raw);
+
+		if (v >= s->min && v <= s->max) {
+			setting_put(s, v);
+		}
+		return 0;
+	}
+	return -ENOENT;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(light, "light", NULL, settings_set_cb, NULL, NULL);
+
+static void setting_save(const struct setting *s)
+{
+	char key[32];
+	uint8_t raw[2];
+
+	snprintk(key, sizeof(key), "light/%s", s->key);
+	sys_put_le16(setting_get(s), raw); /* 1-byte settings use raw[0] only */
+
+	int err = settings_save_one(key, raw, s->size);
+
+	if (err) {
+		printk("Saving %s failed: %d\n", key, err);
+	}
+}
+
+int light_settings_load(void)
+{
+	int err = settings_subsys_init();
+
+	if (err) {
+		printk("Settings init failed: %d\n", err);
+		return err;
+	}
+	err = settings_load_subtree("light");
+
+	/* A bad pair in flash must not invert the color mapping. */
+	if (light_settings.accel_min >= light_settings.accel_max) {
+		light_settings.accel_min = 50;
+		light_settings.accel_max = 200;
+	}
+	return err;
+}
+
+/* ---------- GATT service ---------- */
+
+/* 6d6f6f73 = "moos" */
+#define MOOSE_UUID(n) BT_UUID_128_ENCODE(0x6d6f6f73, 0x6500, 0x4c69, 0x9874, 0x5f5f00000000 + (n))
+
+#define UUID_SERVICE    BT_UUID_DECLARE_128(MOOSE_UUID(0))
+#define UUID_BRIGHTNESS BT_UUID_DECLARE_128(MOOSE_UUID(1))
+#define UUID_ACCEL_MIN  BT_UUID_DECLARE_128(MOOSE_UUID(2))
+#define UUID_ACCEL_MAX  BT_UUID_DECLARE_128(MOOSE_UUID(3))
+#define UUID_SMOOTHING  BT_UUID_DECLARE_128(MOOSE_UUID(4))
+#define UUID_HUE_OFFSET BT_UUID_DECLARE_128(MOOSE_UUID(5))
+#define UUID_LIVE_ACCEL BT_UUID_DECLARE_128(MOOSE_UUID(6))
+
+/* Presentation formats (Bluetooth Assigned Numbers: formats and units) */
+#define FMT_UINT8      0x04
+#define FMT_UINT16     0x06
+#define UNIT_NONE      0x2700
+#define UNIT_MS2       0x2713 /* metres per second squared */
+#define UNIT_DEGREE    0x2763 /* plane angle, degree */
+#define UNIT_PERCENT   0x27AD
+#define NS_BT_SIG      0x01
+
+static const struct bt_gatt_cpf cpf_level = { FMT_UINT8, 0, UNIT_NONE, NS_BT_SIG, 0 };
+static const struct bt_gatt_cpf cpf_accel = { FMT_UINT16, -1, UNIT_MS2, NS_BT_SIG, 0 };
+static const struct bt_gatt_cpf cpf_percent = { FMT_UINT8, 0, UNIT_PERCENT, NS_BT_SIG, 0 };
+static const struct bt_gatt_cpf cpf_degree = { FMT_UINT16, 0, UNIT_DEGREE, NS_BT_SIG, 0 };
+
+static ssize_t read_setting(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			    void *buf, uint16_t len, uint16_t offset)
+{
+	const struct setting *s = attr->user_data;
+	uint8_t raw[2];
+
+	sys_put_le16(setting_get(s), raw); /* 1-byte settings use raw[0] only */
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, raw, s->size);
+}
+
+static ssize_t write_setting(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			     const void *buf, uint16_t len, uint16_t offset,
+			     uint8_t flags)
+{
+	const struct setting *s = attr->user_data;
+
+	if (offset != 0) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+	}
+	if (len != s->size) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+
+	uint16_t v = s->size == 1 ? *(const uint8_t *)buf : sys_get_le16(buf);
+
+	if (v < s->min || v > s->max) {
+		return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+	}
+	/* Keep min < max so the color mapping never inverts or divides by 0. */
+	if ((s == &settings_table[SET_ACCEL_MIN] && v >= light_settings.accel_max) ||
+	    (s == &settings_table[SET_ACCEL_MAX] && v <= light_settings.accel_min)) {
+		return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+	}
+
+	setting_put(s, v);
+	setting_save(s);
+	printk("BLE: %s = %u\n", s->key, v);
+	return len;
+}
+
+static uint16_t live_accel; /* 0.1 m/s^2 */
+static bool live_accel_subscribed;
+
+static ssize_t read_live_accel(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			       void *buf, uint16_t len, uint16_t offset)
+{
+	uint8_t raw[2];
+
+	sys_put_le16(live_accel, raw);
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, raw, sizeof(raw));
+}
+
+static void live_accel_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
+{
+	live_accel_subscribed = (value == BT_GATT_CCC_NOTIFY);
+}
+
+#define SETTING_CHRC(_uuid, _idx, _name, _cpf)                                   \
+	BT_GATT_CHARACTERISTIC(_uuid, BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,        \
+			       BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,               \
+			       read_setting, write_setting,                          \
+			       (void *)&settings_table[_idx]),                       \
+	BT_GATT_CUD(_name, BT_GATT_PERM_READ),                                       \
+	BT_GATT_CPF(_cpf)
+
+BT_GATT_SERVICE_DEFINE(moose_svc,
+	BT_GATT_PRIMARY_SERVICE(UUID_SERVICE),
+	SETTING_CHRC(UUID_BRIGHTNESS, SET_BRIGHTNESS, "Brightness (1-255)", &cpf_level),
+	SETTING_CHRC(UUID_ACCEL_MIN, SET_ACCEL_MIN, "Accel min, blue (0.1 m/s2)", &cpf_accel),
+	SETTING_CHRC(UUID_ACCEL_MAX, SET_ACCEL_MAX, "Accel max, red (0.1 m/s2)", &cpf_accel),
+	SETTING_CHRC(UUID_SMOOTHING, SET_SMOOTHING, "Smoothing alpha (1-100 %)", &cpf_percent),
+	SETTING_CHRC(UUID_HUE_OFFSET, SET_HUE_OFFSET, "LED2 hue offset (deg)", &cpf_degree),
+	BT_GATT_CHARACTERISTIC(UUID_LIVE_ACCEL, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+			       BT_GATT_PERM_READ, read_live_accel, NULL, NULL),
+	BT_GATT_CCC(live_accel_ccc_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+	BT_GATT_CUD("Live accel, filtered (0.1 m/s2)", BT_GATT_PERM_READ),
+	BT_GATT_CPF(&cpf_accel),
+);
+
+static const struct bt_gatt_attr *live_accel_attr;
+
+void ble_report_accel(float filtered_mag)
+{
+	float v = filtered_mag * 10.0f + 0.5f;
+
+	live_accel = (uint16_t)CLAMP(v, 0.0f, 65535.0f);
+	if (live_accel_subscribed && live_accel_attr) {
+		uint8_t raw[2];
+
+		sys_put_le16(live_accel, raw);
+		(void)bt_gatt_notify(NULL, live_accel_attr, raw, sizeof(raw));
+	}
+}
+
+/* ---------- Advertising and connections ---------- */
+
+static const struct bt_data ad[] = {
+	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
+	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME,
+		sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+};
+
+static const struct bt_data sd[] = {
+	BT_DATA_BYTES(BT_DATA_UUID128_ALL, MOOSE_UUID(0)),
+};
+
+/* ~0.5 s interval: quick to find from a phone, light on the battery. */
+#define ADV_PARAMS BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN, 0x0320, 0x0390, NULL)
+
+static void adv_start(struct k_work *work)
+{
+	int err = bt_le_adv_start(ADV_PARAMS, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
+
+	if (err && err != -EALREADY) {
+		printk("BLE: advertising failed: %d\n", err);
+	}
+}
+
+static K_WORK_DEFINE(adv_work, adv_start);
+
+static void on_connected(struct bt_conn *conn, uint8_t err)
+{
+	if (!err) {
+		printk("BLE: connected\n");
+	}
+}
+
+static void on_disconnected(struct bt_conn *conn, uint8_t reason)
+{
+	printk("BLE: disconnected (0x%02x)\n", reason);
+	live_accel_subscribed = false;
+}
+
+/* The connection object is free again: advertise for the next one. */
+static void on_recycled(void)
+{
+	k_work_submit(&adv_work);
+}
+
+BT_CONN_CB_DEFINE(conn_callbacks) = {
+	.connected = on_connected,
+	.disconnected = on_disconnected,
+	.recycled = on_recycled,
+};
+
+int ble_start(void)
+{
+	int err = bt_enable(NULL);
+
+	if (err) {
+		printk("BLE: enable failed: %d\n", err);
+		return err;
+	}
+
+	live_accel_attr = bt_gatt_find_by_uuid(moose_svc.attrs, moose_svc.attr_count,
+					       UUID_LIVE_ACCEL);
+	k_work_submit(&adv_work);
+	return 0;
+}

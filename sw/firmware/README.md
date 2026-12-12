@@ -18,6 +18,26 @@ Runs on the XIAO nRF52840 Sense breadboard prototype now, and on the custom v2 b
 - Hold S1 for 0.5 s: LEDs off, chip enters System OFF. Press S1: wakes, LEDs on within ~50 ms.
 - USB serial console prints acceleration every 0.5 s. Send `BOOTLOADER` + Enter to reboot into the UF2 bootloader.
 
+## Tuning from a phone (BLE)
+
+The board advertises as **Moose Lights** while it's on. Use a generic BLE app such as
+**nRF Connect for Mobile** (iOS/Android): scan, connect, open the service `6d6f6f73-6500-...`.
+Each characteristic shows its name; values are little-endian unsigned integers (in nRF Connect,
+tap the up-arrow, pick UINT8 or UINT16, enter a decimal number).
+
+| Setting | Type | Range | Default | Notes |
+|---|---|---|---|---|
+| Brightness | UINT8 | 1–255 | 255 | |
+| Accel min, blue | UINT16 | 0–1599 | 50 | 0.1 m/s² (50 = 5.0 m/s²); must be < max |
+| Accel max, red | UINT16 | 1–1600 | 200 | 0.1 m/s²; must be > min |
+| Smoothing alpha | UINT8 | 1–100 | 10 | % per sample at 100 Hz; lower = smoother |
+| LED2 hue offset | UINT16 | 0–359 | 180 | degrees from LED1 |
+| Live accel (read/notify) | UINT16 | — | — | filtered \|a\|, 0.1 m/s², 10 Hz; use it to pick min/max |
+
+Writes apply immediately and are saved to flash (they survive power-off and reflashing).
+Out-of-range values are rejected. There is no pairing yet, so anyone nearby with a BLE app can
+change the settings while the device is on.
+
 ## Build and flash
 
 One-time setup: `nrfutil` in `~/.local/bin`, SDK + toolchain installed with

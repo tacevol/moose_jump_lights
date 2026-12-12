@@ -7,6 +7,7 @@
  *   effort), LED2 shown 180 degrees from LED1 (complementary).
  * - Soft power: hold S1 for 0.5 s to enter System OFF; press S1 to wake.
  *   LEDs come on immediately at boot, so a wake press gets instant feedback.
+ * - BLE: settings tunable from a phone and saved to flash (ble_settings.c).
  */
 
 #include <math.h>
@@ -25,16 +26,12 @@
 #include <helpers/nrfx_ram_ctrl.h>
 #include <zephyr/sys/printk.h>
 
+#include "light_settings.h"
+
 #define SAMPLE_PERIOD_MS 10   /* ~100 Hz, same as v1 */
 #define LONG_PRESS_MS    500  /* hold S1 this long to power off */
 #define PRINT_EVERY      50   /* print a reading every N samples (0.5 s) */
-
-/* LED mode 3 parameters, copied from v1 */
-#define LPF_ALPHA     0.1f  /* 0..1, lower = smoother */
-#define MAG_MIN       5.0f  /* m/s^2, maps to blue (240 deg) */
-#define MAG_MAX       20.0f /* m/s^2, maps to red (0 deg) */
-#define BRIGHTNESS    255   /* 0..255; lower it for bench work */
-#define LED2_HUE_OFFS 180.0f
+#define BLE_REPORT_EVERY 10   /* live accel to the phone every N samples (0.1 s) */
 
 #define STRIP_NODE DT_ALIAS(led_strip)
 #define NUM_LEDS   DT_PROP(STRIP_NODE, chain_length)
@@ -79,21 +76,33 @@ static void leds_off(void)
 	led_strip_update_rgb(strip, pixels, NUM_LEDS);
 }
 
-static void leds_update(float accel_mag)
+/* v1 "LED mode 3", parameters from light_settings. Returns the filtered
+ * magnitude.
+ */
+static float leds_update(float accel_mag)
 {
 	static float filtered = 9.81f;
 
-	filtered = LPF_ALPHA * accel_mag + (1.0f - LPF_ALPHA) * filtered;
+	/* Copy once: BLE writes can change the settings at any time. */
+	struct light_settings cfg = light_settings;
+	float alpha = cfg.smoothing / 100.0f;
+	float mag_min = cfg.accel_min / 10.0f;
+	float mag_max = cfg.accel_max / 10.0f;
 
-	float t = (filtered - MAG_MIN) / (MAG_MAX - MAG_MIN);
+	filtered = alpha * accel_mag + (1.0f - alpha) * filtered;
 
-	t = CLAMP(t, 0.0f, 1.0f);
+	float t = 0.0f;
+
+	if (mag_max > mag_min) {
+		t = CLAMP((filtered - mag_min) / (mag_max - mag_min), 0.0f, 1.0f);
+	}
 
 	float hue = 240.0f - 240.0f * t;
 
-	pixels[0] = hue_to_rgb(hue, BRIGHTNESS);
-	pixels[1] = hue_to_rgb(hue + LED2_HUE_OFFS, BRIGHTNESS);
+	pixels[0] = hue_to_rgb(hue, cfg.brightness);
+	pixels[1] = hue_to_rgb(hue + cfg.hue_offset, cfg.brightness);
 	led_strip_update_rgb(strip, pixels, NUM_LEDS);
+	return filtered;
 }
 
 #define IMU_BOOT_MS 50 /* LSM6DS3TR-C turn-on time is up to 35 ms */
@@ -166,10 +175,16 @@ static void print_banner_on_connect(void)
 
 	uart_line_ctrl_get(console, UART_LINE_CTRL_DTR, &dtr);
 	if (dtr && !last_dtr) {
+		struct light_settings cfg = light_settings;
+
 		printk("\n=== Moose lights ===\n"
 		       "LEDs on %lld ms after boot. Hold S1 %d ms to power off; "
-		       "send BOOTLOADER for the bootloader.\n",
-		       leds_on_ms, LONG_PRESS_MS);
+		       "send BOOTLOADER for the bootloader.\n"
+		       "BLE name \"%s\". Settings: brightness %u, accel %u..%u (0.1 m/s^2), "
+		       "smoothing %u%%, hue offset %u deg\n",
+		       leds_on_ms, LONG_PRESS_MS, CONFIG_BT_DEVICE_NAME,
+		       cfg.brightness, cfg.accel_min, cfg.accel_max,
+		       cfg.smoothing, cfg.hue_offset);
 	}
 	last_dtr = dtr;
 }
@@ -288,14 +303,16 @@ int main(void)
 	gpio_pin_configure_dt(&button, GPIO_INPUT);
 
 	/* Light up first, at the resting color, so a wake press gets instant
-	 * feedback; the IMU takes over once it has booted.
+	 * feedback; the IMU and BLE start after that.
 	 */
+	light_settings_load();
 	leds_update(SENSOR_G / 1000000.0f);
 	leds_on_ms = k_uptime_get();
 
 	if (imu_setup() < 0) {
 		fatal("IMU not ready", true);
 	}
+	ble_start();
 
 	/* The press that woke us (or a press held through boot) must be
 	 * released before a long press can power off again.
@@ -315,9 +332,13 @@ int main(void)
 			}
 		} else {
 			float mag = sqrtf(ax * ax + ay * ay + az * az);
+			float filtered = leds_update(mag);
 
-			leds_update(mag);
-			if (++n % PRINT_EVERY == 0) {
+			++n;
+			if (n % BLE_REPORT_EVERY == 0) {
+				ble_report_accel(filtered);
+			}
+			if (n % PRINT_EVERY == 0) {
 				printk("a = %7.2f %7.2f %7.2f  |a| = %6.2f m/s^2\n",
 				       (double)ax, (double)ay, (double)az,
 				       (double)mag);

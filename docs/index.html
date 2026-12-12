@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f9f9f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)">
+<title>Moose Lights tuner</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9;
+    --surface: #ffffff;
+    --ink: #191919;
+    --ink-2: #666666;
+    --grid: #e7e7e7;
+    --axis: #c2c2c2;
+    --ring: rgba(11, 11, 11, 0.10);
+    --series: #257de0;
+    --accent: #257de0;
+    --accent-ink: #ffffff;
+    --critical: #dc3c3d;
+    --good: #006c10;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #0b0b0b;
+      --surface: #191919;
+      --ink: #efefef;
+      --ink-2: #9c9c9c;
+      --grid: #303030;
+      --axis: #474747;
+      --ring: rgba(255, 255, 255, 0.10);
+      --series: #338ced;
+      --accent: #338ced;
+      --accent-ink: #ffffff;
+      --critical: #eb6263;
+      --good: #53c556;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--ink);
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+  main { max-width: 560px; margin: 0 auto; padding: 16px 16px 48px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 0 16px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; }
+  .status { font-size: 14px; color: var(--ink-2); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--axis); }
+  .status.connected .dot { background: var(--good); }
+  .card {
+    background: var(--surface);
+    border-radius: 12px;
+    box-shadow: 0 0 0 1px var(--ring);
+    padding: 16px;
+    margin-bottom: 12px;
+  }
+  button {
+    font: inherit; font-weight: 600;
+    border: 0; border-radius: 10px;
+    padding: 12px 18px; min-height: 48px;
+    background: var(--accent); color: var(--accent-ink);
+    cursor: pointer;
+  }
+  button.secondary { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--axis); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .connect-row { display: flex; gap: 12px; align-items: center; }
+  .connect-row p { margin: 0; color: var(--ink-2); font-size: 14px; }
+  .error { color: var(--critical); font-size: 14px; margin: 10px 0 0; }
+  .error:empty { display: none; }
+
+  /* Live readout */
+  .live-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
+  .label { font-size: 13px; color: var(--ink-2); }
+  .hero { font-size: 40px; font-weight: 650; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .hero small { font-size: 16px; font-weight: 500; color: var(--ink-2); }
+  .peak { font-size: 14px; color: var(--ink-2); text-align: right; font-variant-numeric: tabular-nums; }
+  .leds { display: flex; gap: 10px; align-items: center; }
+  .led {
+    width: 36px; height: 36px; border-radius: 50%;
+    box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--ring);
+    background: #000;
+  }
+  .chart-wrap { position: relative; margin-top: 12px; touch-action: pan-y; }
+  canvas { display: block; width: 100%; height: 180px; }
+  .tip {
+    position: absolute; top: 4px; pointer-events: none;
+    background: var(--surface); color: var(--ink);
+    box-shadow: 0 0 0 1px var(--ring), 0 2px 8px rgba(0,0,0,0.12);
+    border-radius: 8px; padding: 4px 8px; font-size: 13px; white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    transform: translateX(-50%);
+  }
+  .tip[hidden] { display: none; }
+  .chart-note { font-size: 13px; color: var(--ink-2); margin: 8px 0 0; }
+
+  /* Settings */
+  .setting { padding: 14px 0; border-top: 1px solid var(--grid); }
+  .setting:first-of-type { border-top: 0; padding-top: 4px; }
+  .setting-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  .setting-name { font-weight: 600; }
+  .setting-value { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .setting-help { font-size: 13px; color: var(--ink-2); margin-top: 2px; }
+  .slider-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .step {
+    min-height: 40px; min-width: 40px; padding: 0;
+    background: transparent; color: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--axis); border-radius: 10px; font-size: 20px; line-height: 1;
+  }
+  input[type="range"] { flex: 1; min-height: 40px; accent-color: var(--accent); }
+  .actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+  .disabled-group { opacity: 0.45; pointer-events: none; }
+  footer { font-size: 13px; color: var(--ink-2); margin-top: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Moose Lights tuner</h1>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">Not connected</span></div>
+  </header>
+
+  <section class="card" id="connect-card">
+    <div class="connect-row">
+      <button id="connect">Connect</button>
+      <p id="connect-help">Turn the lights on, then connect.</p>
+    </div>
+    <p class="error" id="error"></p>
+  </section>
+
+  <p class="card" id="demo-banner" hidden><b>Demo mode:</b> simulated acceleration, not connected to a device.</p>
+
+  <section class="card disabled-group" id="live-card" aria-label="Live acceleration">
+    <div class="live-top">
+      <div>
+        <div class="label">Live acceleration (smoothed)</div>
+        <div class="hero"><span id="live-value">–</span> <small>m/s²</small></div>
+      </div>
+      <div>
+        <div class="leds" aria-label="Current LED colors">
+          <div class="led" id="led1" title="LED 1"></div>
+          <div class="led" id="led2" title="LED 2"></div>
+        </div>
+        <div class="peak">Peak (15 s): <span id="peak">–</span></div>
+      </div>
+    </div>
+    <div class="chart-wrap" id="chart-wrap">
+      <canvas id="chart" role="img" aria-label="Smoothed acceleration over the last 15 seconds, with the blue and red thresholds"></canvas>
+      <div class="tip" id="tip" hidden></div>
+    </div>
+    <p class="chart-note">Set <b>blue</b> near your dog's resting/trotting value and <b>red</b> near a hard sprint or jump.</p>
+  </section>
+
+  <section class="card disabled-group" id="settings-card" aria-label="Settings">
+    <div id="settings"></div>
+    <div class="actions"><button class="secondary" id="reset">Reset to defaults</button></div>
+  </section>
+
+  <footer>Changes apply instantly and are saved on the device. Needs a browser with Web Bluetooth (Chrome on Android).</footer>
+</main>
+
+<script>
+"use strict";
+
+const uuid = n => `6d6f6f73-6500-4c69-9874-5f5f${n.toString(16).padStart(8, "0")}`;
+const SERVICE = uuid(0);
+const LIVE = uuid(6);
+
+/* Matches src/ble_settings.c. Raw device units; `scale` converts to display. */
+const SETTINGS = [
+  { key: "brightness", n: 1, bytes: 1, def: 255, min: 1, max: 255, step: 1, scale: 1,
+    name: "Brightness", fmt: v => `${Math.round(v / 255 * 100)}%`,
+    help: "LED brightness. Lower saves battery." },
+  { key: "accel_min", n: 2, bytes: 2, def: 50, min: 0, max: 600, step: 1, scale: 0.1,
+    name: "Blue at", fmt: v => `${v.toFixed(1)} m/s²`,
+    help: "At or below this, LED 1 is blue." },
+  { key: "accel_max", n: 3, bytes: 2, def: 200, min: 1, max: 600, step: 1, scale: 0.1,
+    name: "Red at", fmt: v => `${v.toFixed(1)} m/s²`,
+    help: "At or above this, LED 1 is red. Colors sweep through the rainbow in between." },
+  { key: "smoothing", n: 4, bytes: 1, def: 10, min: 1, max: 100, step: 1, scale: 1,
+    name: "Responsiveness", fmt: v => `${v}% · ~${responseMs(v)} ms`,
+    help: "Higher reacts faster; lower is smoother and less flickery." },
+  { key: "hue_offset", n: 5, bytes: 2, def: 180, min: 0, max: 359, step: 1, scale: 1,
+    name: "LED 2 color offset", fmt: v => `${v}°`,
+    help: "LED 2's hue relative to LED 1. 180° = opposite colors." },
+];
+const byKey = Object.fromEntries(SETTINGS.map(s => [s.key, s]));
+
+/* Time for the low-pass filter (100 Hz samples) to cover ~63% of a step. */
+function responseMs(pct) {
+  const a = pct / 100;
+  if (a >= 1) return 10;
+  return Math.round(-10 / Math.log(1 - a));
+}
+
+const $ = id => document.getElementById(id);
+let device = null, chars = {}, liveChar = null;
+const values = Object.fromEntries(SETTINGS.map(s => [s.key, s.def]));
+
+/* ---------- GATT: one operation at a time ---------- */
+let gattQueue = Promise.resolve();
+function gatt(op) {
+  const p = gattQueue.then(op);
+  gattQueue = p.catch(() => {});
+  return p;
+}
+
+function encode(s, raw) {
+  const dv = new DataView(new ArrayBuffer(s.bytes));
+  if (s.bytes === 1) dv.setUint8(0, raw); else dv.setUint16(0, raw, true);
+  return dv;
+}
+function decode(s, dv) {
+  return s.bytes === 1 ? dv.getUint8(0) : dv.getUint16(0, true);
+}
+
+/* ---------- UI: settings ---------- */
+function buildSettings() {
+  const root = $("settings");
+  for (const s of SETTINGS) {
+    const el = document.createElement("div");
+    el.className = "setting";
+    el.innerHTML = `
+      <div class="setting-head">
+        <span class="setting-name" id="${s.key}-label">${s.name}</span>
+        <span class="setting-value" id="${s.key}-value"></span>
+      </div>
+      <div class="setting-help">${s.help}</div>
+      <div class="slider-row">
+        <button class="step" data-key="${s.key}" data-dir="-1" aria-label="Decrease ${s.name}">−</button>
+        <input type="range" id="${s.key}" min="${s.min}" max="${s.max}" step="${s.step}"
+               value="${s.def}" aria-labelledby="${s.key}-label">
+        <button class="step" data-key="${s.key}" data-dir="1" aria-label="Increase ${s.name}">+</button>
+      </div>`;
+    root.appendChild(el);
+    const input = el.querySelector("input");
+    input.addEventListener("input", () => setLocal(s.key, +input.value, true));
+    input.addEventListener("change", () => writeNow(s.key));
+  }
+  root.addEventListener("click", e => {
+    const b = e.target.closest(".step");
+    if (!b) return;
+    const s = byKey[b.dataset.key];
+    setLocal(s.key, values[s.key] + Number(b.dataset.dir) * s.step, false);
+    writeNow(s.key);
+  });
+}
+
+/* Keep blue < red: nudge the other threshold out of the way. */
+function setLocal(key, raw, throttled) {
+  const s = byKey[key];
+  raw = Math.min(s.max, Math.max(s.min, Math.round(raw)));
+  values[key] = raw;
+  if (key === "accel_min" && raw >= values.accel_max) {
+    values.accel_max = Math.min(byKey.accel_max.max, raw + 1);
+    if (raw >= values.accel_max) values.accel_min = raw = values.accel_max - 1;
+    queueWrite("accel_max");
+  }
+  if (key === "accel_max" && raw <= values.accel_min) {
+    values.accel_min = Math.max(byKey.accel_min.min, raw - 1);
+    if (raw <= values.accel_min) values.accel_max = raw = values.accel_min + 1;
+    queueWrite("accel_min");
+  }
+  renderSettings();
+  if (throttled) queueWrite(key);
+}
+
+function renderSettings() {
+  for (const s of SETTINGS) {
+    $(s.key).value = values[s.key];
+    $(`${s.key}-value`).textContent = s.fmt(values[s.key] * s.scale);
+  }
+  drawChart();
+  renderLeds();
+}
+
+/* Throttle slider drags to ~8 writes/s per setting; always send the latest. */
+const timers = {};
+function queueWrite(key) {
+  if (timers[key]) return;
+  timers[key] = setTimeout(() => { timers[key] = null; writeNow(key); }, 120);
+}
+async function writeNow(key) {
+  const s = byKey[key], c = chars[key];
+  if (!c) return;
+  const write = k => gatt(() => chars[k].writeValueWithResponse(encode(byKey[k], values[k])));
+  try {
+    if (key === "accel_min" || key === "accel_max") {
+      // The device always enforces min < max. Writing max, min, max reaches
+      // any new valid pair from any old one; the first write may be refused
+      // when both thresholds moved down, which is fine.
+      await write("accel_max").catch(() => {});
+      await write("accel_min");
+      await write("accel_max");
+    } else {
+      await write(key);
+    }
+    showError("");
+  } catch (err) {
+    // Device rejected it (e.g. a transient min/max clash): resync from it.
+    await readAll().catch(() => {});
+    if (device && device.gatt.connected) showError(`Couldn't save ${s.name.toLowerCase()}: ${err.message}`);
+  }
+}
+
+async function readAll() {
+  for (const s of SETTINGS) {
+    const dv = await gatt(() => chars[s.key].readValue());
+    values[s.key] = decode(s, dv);
+  }
+  renderSettings();
+}
+
+$("reset").addEventListener("click", async () => {
+  for (const s of SETTINGS) values[s.key] = s.def;
+  renderSettings();
+  for (const s of SETTINGS) await writeNow(s.key);
+});
+
+/* ---------- LED color preview (same math as the firmware) ---------- */
+function hueToRgb(h, v) {
+  h = ((h % 360) + 360) % 360;
+  const x = 1 - Math.abs(((h / 60) % 2) - 1);
+  const [r, g, b] = [[1, x, 0], [x, 1, 0], [0, 1, x], [0, x, 1], [x, 0, 1], [1, 0, x]][Math.floor(h / 60)];
+  return `rgb(${Math.round(r * v)}, ${Math.round(g * v)}, ${Math.round(b * v)})`;
+}
+let lastLive = null;
+function renderLeds() {
+  const mag = lastLive ?? 9.8;
+  const lo = values.accel_min / 10, hi = values.accel_max / 10;
+  const t = hi > lo ? Math.min(1, Math.max(0, (mag - lo) / (hi - lo))) : 0;
+  const hue = 240 - 240 * t;
+  // Preview at full brightness so dim settings stay visible on screen.
+  $("led1").style.background = hueToRgb(hue, 255);
+  $("led2").style.background = hueToRgb(hue + values.hue_offset, 255);
+}
+
+/* ---------- Live chart ---------- */
+const HISTORY_S = 15, RATE_HZ = 10, N = HISTORY_S * RATE_HZ;
+const samples = []; // {t, v}
+const canvas = $("chart"), ctx = canvas.getContext("2d");
+let hoverX = null;
+
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function drawChart() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const padL = 34, padR = 8, padT = 8, padB = 22;
+  const pw = w - padL - padR, ph = h - padT - padB;
+  const lo = values.accel_min / 10, hi = values.accel_max / 10;
+  const dataMax = samples.reduce((m, s) => Math.max(m, s.v), 0);
+  const yMax = niceCeil(Math.max(hi * 1.15, dataMax * 1.1, 10));
+  const y = v => padT + ph - (v / yMax) * ph;
+  const now = performance.now() / 1000;
+  const x = t => padL + pw - ((now - t) / HISTORY_S) * pw;
+
+  ctx.font = "12px system-ui, sans-serif";
+  ctx.textBaseline = "middle";
+
+  // Gridlines + y ticks
+  const step = niceStep(yMax / 4);
+  ctx.lineWidth = 1;
+  for (let v = 0; v <= yMax + 1e-6; v += step) {
+    ctx.strokeStyle = v === 0 ? cssVar("--axis") : cssVar("--grid");
+    ctx.beginPath(); ctx.moveTo(padL, Math.round(y(v)) + 0.5); ctx.lineTo(padL + pw, Math.round(y(v)) + 0.5); ctx.stroke();
+    ctx.fillStyle = cssVar("--ink-2"); ctx.textAlign = "right";
+    ctx.fillText(String(Math.round(v)), padL - 6, y(v));
+  }
+  // x labels
+  ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillStyle = cssVar("--ink-2");
+  for (const ago of [15, 10, 5, 0]) {
+    const px = padL + pw - (ago / HISTORY_S) * pw;
+    ctx.textAlign = ago === 15 ? "left" : ago === 0 ? "right" : "center";
+    ctx.fillText(ago === 0 ? "now" : `−${ago} s`, ago === 15 ? padL : px, padT + ph + 6);
+  }
+
+  // Threshold lines, labelled directly
+  ctx.setLineDash([4, 4]); ctx.lineWidth = 1; ctx.strokeStyle = cssVar("--ink-2");
+  ctx.textBaseline = "bottom"; ctx.textAlign = "left"; ctx.fillStyle = cssVar("--ink-2");
+  for (const [v, label] of [[lo, "blue"], [hi, "red"]]) {
+    const py = Math.round(y(v)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(padL + pw, py); ctx.stroke();
+    ctx.fillText(`${label} ${v.toFixed(1)}`, padL + 4, py - 2);
+  }
+  ctx.setLineDash([]);
+
+  // Series
+  const pts = samples.filter(s => now - s.t <= HISTORY_S);
+  if (pts.length > 1) {
+    ctx.strokeStyle = cssVar("--series"); ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.lineCap = "round";
+    ctx.beginPath();
+    pts.forEach((s, i) => (i ? ctx.lineTo(x(s.t), y(s.v)) : ctx.moveTo(x(s.t), y(s.v))));
+    ctx.stroke();
+  }
+
+  // Hover crosshair + tooltip
+  const tip = $("tip");
+  if (hoverX !== null && pts.length) {
+    let best = pts[0];
+    for (const s of pts) if (Math.abs(x(s.t) - hoverX) < Math.abs(x(best.t) - hoverX)) best = s;
+    const bx = x(best.t), by = y(best.v);
+    ctx.strokeStyle = cssVar("--axis"); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(Math.round(bx) + 0.5, padT); ctx.lineTo(Math.round(bx) + 0.5, padT + ph); ctx.stroke();
+    ctx.fillStyle = cssVar("--series"); ctx.strokeStyle = cssVar("--surface"); ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(bx, by, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    tip.hidden = false;
+    tip.textContent = `${best.v.toFixed(1)} m/s² · ${(now - best.t).toFixed(1)} s ago`;
+    tip.style.left = `${Math.min(w - 70, Math.max(70, bx))}px`;
+  } else {
+    tip.hidden = true;
+  }
+}
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const f = raw / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+}
+function niceCeil(v) { const s = niceStep(v / 4); return Math.ceil(v / s) * s; }
+
+const wrap = $("chart-wrap");
+wrap.addEventListener("pointermove", e => { hoverX = e.clientX - canvas.getBoundingClientRect().left; drawChart(); });
+wrap.addEventListener("pointerdown", e => { hoverX = e.clientX - canvas.getBoundingClientRect().left; drawChart(); });
+wrap.addEventListener("pointerleave", () => { hoverX = null; drawChart(); });
+wrap.addEventListener("pointercancel", () => { hoverX = null; drawChart(); });
+window.addEventListener("resize", drawChart);
+
+function onLive(e) {
+  const v = e.target.value.getUint16(0, true) / 10;
+  lastLive = v;
+  const t = performance.now() / 1000;
+  samples.push({ t, v });
+  while (samples.length > N + 20) samples.shift();
+  $("live-value").textContent = v.toFixed(1);
+  const recent = samples.filter(s => t - s.t <= HISTORY_S);
+  $("peak").textContent = `${Math.max(...recent.map(s => s.v)).toFixed(1)} m/s²`;
+  renderLeds();
+}
+(function tick() { if (device && device.gatt.connected) drawChart(); requestAnimationFrame(tick); })();
+
+/* ---------- Connection ---------- */
+function setStatus(text, connected) {
+  $("status-text").textContent = text;
+  $("status").classList.toggle("connected", !!connected);
+  for (const id of ["live-card", "settings-card"]) $(id).classList.toggle("disabled-group", !connected);
+}
+function showError(msg) { $("error").textContent = msg; }
+
+async function connect() {
+  showError("");
+  $("connect").disabled = true;
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [SERVICE] }, { name: "Moose Lights" }],
+        optionalServices: [SERVICE],
+      });
+      device.addEventListener("gattserverdisconnected", onDisconnected);
+    }
+    setStatus("Connecting…", false);
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    for (const s of SETTINGS) chars[s.key] = await svc.getCharacteristic(uuid(s.n));
+    liveChar = await svc.getCharacteristic(LIVE);
+    await readAll();
+    liveChar.addEventListener("characteristicvaluechanged", onLive);
+    await gatt(() => liveChar.startNotifications());
+    setStatus(device.name || "Connected", true);
+    $("connect").textContent = "Disconnect";
+    $("connect-help").textContent = "Connected. Changes save automatically.";
+  } catch (err) {
+    setStatus("Not connected", false);
+    if (err.name !== "NotFoundError") showError(err.message); // NotFoundError = chooser cancelled
+    $("connect").textContent = device ? "Reconnect" : "Connect";
+  } finally {
+    $("connect").disabled = false;
+  }
+}
+
+function onDisconnected() {
+  chars = {}; liveChar = null;
+  setStatus("Disconnected", false);
+  $("connect").textContent = "Reconnect";
+  $("connect-help").textContent = "Lights off or out of range? Turn them on and reconnect.";
+}
+
+$("connect").addEventListener("click", () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  else connect();
+});
+
+buildSettings();
+renderSettings();
+
+/* #demo: simulated data for previewing the layout without a device. */
+if (location.hash === "#demo") {
+  $("demo-banner").hidden = false;
+  $("connect-card").hidden = true;
+  setStatus("Demo", true);
+  let f = 9.8, k = 0;
+  const demoDevice = { gatt: { connected: true } };
+  device = demoDevice;
+  setInterval(() => {
+    k++;
+    const burst = (k % 80) > 60 ? 18 * Math.sin(((k % 80) - 60) / 20 * Math.PI) : 0;
+    const raw = 9.8 + 3 * Math.sin(k / 3) + burst + (Math.random() - 0.5) * 2;
+    f = 0.35 * raw + 0.65 * f;
+    onLive({ target: { value: new DataView(Uint16Array.of(Math.round(f * 10)).buffer) } });
+  }, 100);
+}
+if (!navigator.bluetooth) {
+  $("connect").disabled = true;
+  showError("This browser doesn't support Web Bluetooth. On Android, open this page in Chrome " +
+            "(GrapheneOS's Vanadium may not include it). The page must be served over https.");
+}
+</script>
+</body>
+</html>
