@@ -541,7 +541,22 @@ function summarize(rows, flagIdx) {
   for (let i = Math.max(0, pi - 200); i < Math.min(mags.length, pi + 200); i += 5) {
     trace.push(Math.max(...mags.slice(i, i + 5)).toFixed(1));
   }
+  // Whole window, |a| in g every 100 ms (max of each 100 ms), oldest first
+  const full = [];
+  for (let i = 0; i < mags.length; i += 10) full.push(Math.max(...mags.slice(i, i + 10)).toFixed(1));
+  // Airtime marker: lowest |a| averaged over 150 ms, and how long |a| stays under 0.3 g there
+  let lowI = 0, lowV = Infinity;
+  for (let i = 0; i + 15 <= mags.length; i++) {
+    const v = mags.slice(i, i + 15).reduce((a, b) => a + b, 0) / 15;
+    if (v < lowV) { lowV = v; lowI = i; }
+  }
+  let a0 = lowI + 7, a1 = lowI + 7;
+  while (a0 > 0 && mags[a0 - 1] < 0.3) a0--;
+  while (a1 < mags.length - 1 && mags[a1 + 1] < 0.3) a1++;
+  const airMs = mags[lowI + 7] < 0.3 ? (a1 - a0 + 1) * SLOT_MS : 0;
   return { peakG: mags[pi], peakAt: (pi - flagIdx) * SLOT_MS / 1000, axisG, clipped,
+           lowG: lowV, lowAt: (lowI + 7 - flagIdx) * SLOT_MS / 1000, airMs,
+           full: full.join(" "), fullFrom: -flagIdx * SLOT_MS / 1000,
            traceFrom: (Math.max(0, pi - 200) - pi) * SLOT_MS / 1000, trace: trace.join(" ") };
 }
 
@@ -606,14 +621,19 @@ $("events-clear").addEventListener("click", () => {
 
 function eventsText() {
   if (!events.length) return [];
-  const out = [`Flagged events (${events.length}); peak time is relative to the flag; |a| trace in g every 50 ms around the peak:`];
+  const out = [`Flagged events (${events.length}); times are relative to the flag; |a| traces in g:`];
   events.forEach((e, i) => {
     const head = `#${i + 1} ${e.label}${e.note ? ` "${e.note}"` : ""} at ${clock(e.t)}`;
     if (e.status === "saved") {
       const m = e.sum;
       out.push(`${head}: peak |a| ${m.peakG.toFixed(1)} g at ${m.peakAt.toFixed(2)} s, max axis ${m.axisG.toFixed(1)} g, ` +
                `records at 16 g limit ${m.clipped}${e.partial ? `, only ${e.partial} s recorded` : ""}`);
+      if (m.full) {
+        out.push(`  lowest |a| ${m.lowG.toFixed(2)} g at ${m.lowAt.toFixed(2)} s` +
+                 (m.airMs ? ` (under 0.3 g for ${m.airMs} ms: free fall?)` : ""));
+      }
       out.push(`  trace from ${m.traceFrom.toFixed(1)} s rel. peak: ${m.trace}`);
+      if (m.full) out.push(`  whole window, |a| max per 100 ms from ${m.fullFrom.toFixed(1)} s: ${m.full}`);
     } else {
       out.push(`${head}: ${e.status === "pending" ? "not downloaded yet" : `not recorded (${e.why})`}`);
     }
