@@ -15,7 +15,7 @@ Runs on the XIAO nRF52840 Sense breadboard prototype now, and on the custom v2 b
 ## Behavior
 
 - LEDs: v1 "mode 3": filtered |accel| mapped blue (rest) → red (≥20 m/s²); LED2 is 180° from LED1.
-- Hold S1 for 1 s: LEDs off, chip enters System OFF. Press S1: wakes, LEDs on within ~50 ms.
+- Hold S1 for 0.5 s: LEDs off, chip enters System OFF. Press S1: wakes, LEDs on within ~50 ms.
 - USB serial console prints acceleration every 0.5 s. Send `BOOTLOADER` + Enter to reboot into the UF2 bootloader.
 
 ## Build and flash

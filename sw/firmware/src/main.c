@@ -5,7 +5,7 @@
  * - Drives two WS2812B LEDs with v1's "LED mode 3": low-pass filtered
  *   acceleration magnitude mapped to hue (blue at rest -> red at high
  *   effort), LED2 shown 180 degrees from LED1 (complementary).
- * - Soft power: hold S1 for 1 s to enter System OFF; press S1 to wake.
+ * - Soft power: hold S1 for 0.5 s to enter System OFF; press S1 to wake.
  *   LEDs come on immediately at boot, so a wake press gets instant feedback.
  */
 
@@ -26,7 +26,7 @@
 #include <zephyr/sys/printk.h>
 
 #define SAMPLE_PERIOD_MS 10   /* ~100 Hz, same as v1 */
-#define LONG_PRESS_MS    1000 /* hold S1 this long to power off */
+#define LONG_PRESS_MS    500  /* hold S1 this long to power off */
 #define PRINT_EVERY      50   /* print a reading every N samples (0.5 s) */
 
 /* LED mode 3 parameters, copied from v1 */

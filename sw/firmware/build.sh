@@ -21,8 +21,7 @@ nrfutil sdk-manager toolchain launch --ncs-version "$NCS_VERSION" -- \
 
 if [[ ! -d "$DRIVE" && -e "$PORT" ]]; then
     echo "Asking the running app to enter the bootloader..."
-    stty -F "$PORT" 115200 raw -echo 2>/dev/null || true
-    printf 'BOOTLOADER\n' > "$PORT" || true
+    python3 -I "$APP_DIR/tools/enter_bootloader.py" "$PORT" || true
 fi
 
 echo "Waiting for $DRIVE (double-tap reset if it doesn't appear)..."
