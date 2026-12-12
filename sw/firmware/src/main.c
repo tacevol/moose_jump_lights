@@ -30,6 +30,7 @@
 
 #include "light_settings.h"
 #include "peak.h"
+#include "trace.h"
 
 #define SAMPLE_PERIOD_MS 10   /* light update rate: ~100 Hz, same as v1 */
 #define IMU_ODR_HZ       1666 /* sensor output rate */
@@ -215,6 +216,7 @@ static void sampler(void *p1, void *p2, void *p3)
 			continue;
 		}
 		peak_update(a[0], a[1], a[2]);
+		trace_push(a[0], a[1], a[2]);
 
 		k_spinlock_key_t key = k_spin_lock(&latest_lock);
 

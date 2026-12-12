@@ -117,6 +117,22 @@
   .stats { width: 100%; border-collapse: collapse; margin-top: 10px; font-variant-numeric: tabular-nums; }
   .stats td { padding: 8px 0; border-top: 1px solid var(--grid); }
   .stats td:last-child { text-align: right; font-weight: 600; }
+  /* Flagged events */
+  .flag-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+  .flag-row button { min-height: 64px; font-size: 18px; }
+  .note-input {
+    width: 100%; box-sizing: border-box; margin-top: 8px; padding: 10px 12px; min-height: 44px;
+    font: inherit; color: var(--ink); background: transparent;
+    border: 0; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--axis);
+  }
+  .events { list-style: none; padding: 0; margin: 10px 0 0; }
+  .events li { padding: 10px 0; border-top: 1px solid var(--grid); font-size: 14px; }
+  .events .ev-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .events .ev-title { font-weight: 600; }
+  .events .ev-detail { color: var(--ink-2); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .events .ev-detail.bad { color: var(--critical); }
+  .events button { min-height: 36px; padding: 4px 10px; font-size: 13px; }
+  .events-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
   .banner {
     position: sticky; top: 0; z-index: 10;
     margin: 0 -16px 12px; padding: 12px 16px;
@@ -160,6 +176,22 @@
     <p class="error" id="error"></p>
   </section>
 
+  <section class="card" id="events-card" aria-label="Flag events">
+    <div class="label">Flag an event (works without a connection)</div>
+    <div class="flag-row">
+      <button data-flag="catch">Catch</button>
+      <button data-flag="miss">Miss</button>
+      <button data-flag="other">Other</button>
+    </div>
+    <input class="note-input" id="flag-note" type="text" placeholder="Note for the next flag (optional), e.g. shake" autocomplete="off">
+    <p class="chart-note" id="events-help">Tap right after it happens. The lights record the last 4 minutes: connect within about 3½ min of the first flag to download the 15 s before each one. Don't turn the lights off before that.</p>
+    <ul class="events" id="events"></ul>
+    <div class="events-actions" id="events-actions" hidden>
+      <button class="secondary" id="events-save">Save CSVs</button>
+      <button class="secondary" id="events-clear">Clear list</button>
+    </div>
+  </section>
+
   <p class="card" id="demo-banner" hidden><b>Demo mode:</b> simulated acceleration, not connected to a device.</p>
 
   <section class="card disabled-group" id="live-card" aria-label="Live acceleration">
@@ -201,10 +233,10 @@
     <div class="actions"><button class="secondary" id="peak-reset">Reset peaks</button></div>
   </section>
 
-  <section class="card disabled-group" id="share-card" aria-label="Share results">
+  <section class="card" id="share-card" aria-label="Share results">
     <div class="connect-row">
       <button id="copy-results">Copy results</button>
-      <p id="copy-help">Copies build, settings, peaks and the last 15 s as text, to paste into a chat.</p>
+      <p id="copy-help">Copies build, settings, peaks, flagged events and the last 15 s as text, to paste into a chat.</p>
     </div>
   </section>
 
@@ -412,6 +444,183 @@ $("peak-reset").addEventListener("click", async () => {
   renderPeak(await gatt(() => peakChar.readValue()));
 });
 
+/* ---------- Flagged events ----------
+ * Flags are stored on the phone (localStorage) with the phone's clock time, so
+ * they work out of range. On connect the page aligns the phone clock with the
+ * lights' uptime (recording info, characteristic 11) and downloads the 15 s
+ * before each pending flag from the lights' 4-minute recording
+ * (characteristic 12). Each event becomes a v1-style CSV (t_ms,yaw,pitch,roll,
+ * ax,ay,az,event,note; last row = the flag) plus a short summary.
+ */
+const TRACE_INFO = uuid(11), TRACE_DATA = uuid(12);
+const SLOT_MS = 10, PRE_S = 15, CLIP_RAW = Math.round(15.8 * G * 100);
+const WINDOW_S = 245 - PRE_S - 5; // connect within this long of a flag for the full 15 s
+let traceInfoChar = null, traceDataChar = null, syncing = false;
+let events = [];
+try { events = JSON.parse(localStorage.getItem("moose_events") || "[]"); } catch { events = []; }
+const saveEvents = () => localStorage.setItem("moose_events", JSON.stringify(events));
+const LABELS = { catch: "Catch", miss: "Miss", other: "Other" };
+const clock = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+function renderEvents() {
+  const ul = $("events");
+  ul.innerHTML = "";
+  events.forEach((e, i) => {
+    const li = document.createElement("li");
+    let detail = "", bad = false;
+    if (e.status === "pending") {
+      const left = Math.round(WINDOW_S - (Date.now() - e.t) / 1000);
+      detail = left > 0 ? `Waiting for download: connect within ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`
+                        : "Waiting for download (may be partly overwritten: connect now)";
+      bad = left <= 30;
+    } else if (e.status === "saved") {
+      const m = e.sum;
+      detail = `Peak ${m.peakG.toFixed(1)} g at ${m.peakAt >= 0 ? "+" : ""}${m.peakAt.toFixed(1)} s, axis ${m.axisG.toFixed(1)} g` +
+               `${m.clipped ? `, AT 16 g LIMIT (${m.clipped})` : ""}` + (e.partial ? `, only ${e.partial} s recorded` : "");
+      bad = m.clipped > 0;
+    } else {
+      detail = `Not recorded: ${e.why}`; bad = true;
+    }
+    li.innerHTML = `<div class="ev-head"><span class="ev-title"></span><span></span></div><div class="ev-detail${bad ? " bad" : ""}"></div>`;
+    li.querySelector(".ev-title").textContent = `#${i + 1} ${LABELS[e.label]}${e.note ? ` · ${e.note}` : ""} · ${clock(e.t)}`;
+    li.querySelector(".ev-detail").textContent = detail;
+    const btns = li.querySelector(".ev-head span:last-child");
+    const noteBtn = document.createElement("button");
+    noteBtn.className = "secondary"; noteBtn.textContent = "Note";
+    noteBtn.onclick = () => { const n = prompt("Note for this event:", e.note || ""); if (n !== null) { e.note = n.trim(); saveEvents(); renderEvents(); } };
+    btns.append(noteBtn);
+    if (e.status === "saved") {
+      const b = document.createElement("button");
+      b.className = "secondary"; b.textContent = "CSV"; b.style.marginLeft = "6px";
+      b.onclick = () => saveCsv(e);
+      btns.append(b);
+    }
+    ul.append(li);
+  });
+  $("events-actions").hidden = !events.length;
+}
+setInterval(() => { if (events.some(e => e.status === "pending")) renderEvents(); }, 1000);
+
+document.querySelectorAll("[data-flag]").forEach(btn => btn.addEventListener("click", () => {
+  events.push({ id: Date.now(), t: Date.now(), label: btn.dataset.flag, note: $("flag-note").value.trim(), status: "pending" });
+  $("flag-note").value = "";
+  saveEvents(); renderEvents();
+  if (navigator.vibrate) navigator.vibrate(60);
+  if (device && device.gatt.connected) setTimeout(syncEvents, 300);
+}));
+
+/* Read records [start, start + n) from the lights. */
+let traceRx = null;
+function onTraceData(ev) {
+  const dv = ev.target.value, slot = dv.getUint32(0, true);
+  if (!traceRx) return;
+  if (slot === 0xffffffff) { traceRx.done(); return; }
+  for (let i = 0; 4 + i * 6 + 6 <= dv.byteLength; i++) {
+    traceRx.recs.set(slot + i, [dv.getInt16(4 + i * 6, true), dv.getInt16(6 + i * 6, true), dv.getInt16(8 + i * 6, true)]);
+  }
+}
+function readTrace(start, n) {
+  return new Promise((resolve, reject) => {
+    const recs = new Map();
+    const timer = setTimeout(() => { traceRx = null; reject(new Error("recording download timed out")); }, 30000);
+    traceRx = { recs, done: () => { clearTimeout(timer); traceRx = null; resolve(recs); } };
+    const req = new DataView(new ArrayBuffer(6));
+    req.setUint32(0, start, true); req.setUint16(4, n, true);
+    gatt(() => traceDataChar.writeValueWithResponse(req)).catch(err => { clearTimeout(timer); traceRx = null; reject(err); });
+  });
+}
+
+function summarize(rows, flagIdx) {
+  const mags = rows.map(r => Math.hypot(r[0], r[1], r[2]) / 100 / G);
+  let pi = 0;
+  mags.forEach((m, i) => { if (m > mags[pi]) pi = i; });
+  const axisG = Math.max(...rows.map(r => Math.max(Math.abs(r[0]), Math.abs(r[1]), Math.abs(r[2])))) / 100 / G;
+  const clipped = rows.filter(r => r.some(x => Math.abs(x) >= CLIP_RAW)).length;
+  // |a| in g every 50 ms (max of each 50 ms), 2 s either side of the peak
+  const trace = [];
+  for (let i = Math.max(0, pi - 200); i < Math.min(mags.length, pi + 200); i += 5) {
+    trace.push(Math.max(...mags.slice(i, i + 5)).toFixed(1));
+  }
+  return { peakG: mags[pi], peakAt: (pi - flagIdx) * SLOT_MS / 1000, axisG, clipped,
+           traceFrom: (Math.max(0, pi - 200) - pi) * SLOT_MS / 1000, trace: trace.join(" ") };
+}
+
+async function syncEvents() {
+  if (syncing || !traceInfoChar || !events.some(e => e.status === "pending")) return;
+  syncing = true;
+  try {
+    const t0 = Date.now();
+    const info = await gatt(() => traceInfoChar.readValue());
+    const t1 = Date.now();
+    const nowMs = info.getUint32(0, true), oldest = info.getUint32(4, true);
+    const newest = info.getUint32(8, true), count = info.getUint32(12, true);
+    const bootAt = (t0 + t1) / 2 - nowMs; // phone time when the lights started
+    for (const e of events.filter(x => x.status === "pending")) {
+      const flagSlot = Math.min(Math.floor((e.t - bootAt) / SLOT_MS), newest);
+      if (e.t < bootAt || !count) {
+        e.status = "missed"; e.why = "the lights restarted after this flag (turned off or updated)"; continue;
+      }
+      const first = oldest + 10; // the oldest records are being overwritten
+      if (flagSlot < first) { e.status = "missed"; e.why = "too long before connecting (over 4 min)"; continue; }
+      const start = Math.max(flagSlot - PRE_S * 1000 / SLOT_MS, first);
+      $("events-help").textContent = `Downloading event #${events.indexOf(e) + 1}…`;
+      const recs = await readTrace(start, flagSlot - start + 1);
+      const slots = [...recs.keys()].sort((a, b) => a - b);
+      if (!slots.length) { e.status = "missed"; e.why = "no data for this time"; continue; }
+      const rows = slots.map(k => recs.get(k));
+      const lines = ["t_ms,yaw,pitch,roll,ax,ay,az,event,note"];
+      slots.forEach((k, i) => lines.push(`${k * SLOT_MS},,,,${rows[i].map(x => (x / 100).toFixed(2)).join(",")},,`));
+      lines.push(`${flagSlot * SLOT_MS},,,,,,,${e.label},${(e.note || "").replace(/[,\n]/g, " ")}`);
+      localStorage.setItem(`moose_csv_${e.id}`, lines.join("\n") + "\n");
+      e.sum = summarize(rows, slots.indexOf(flagSlot) >= 0 ? slots.indexOf(flagSlot) : rows.length - 1);
+      e.partial = slots.length < PRE_S * 1000 / SLOT_MS ? +(slots.length * SLOT_MS / 1000).toFixed(1) : 0;
+      e.status = "saved";
+      saveEvents(); renderEvents();
+    }
+    $("events-help").textContent = "Downloaded. Tap Copy results to send the summary; Save CSVs keeps the full data.";
+  } catch (err) {
+    $("events-help").textContent = `Download failed: ${err.message}. Reconnect to retry.`;
+  } finally {
+    syncing = false; saveEvents(); renderEvents();
+  }
+}
+
+function saveCsv(e) {
+  const csv = localStorage.getItem(`moose_csv_${e.id}`);
+  if (!csv) return;
+  const d = new Date(e.t), pad = n => String(n).padStart(2, "0");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = `moose_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}_${e.label}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+$("events-save").addEventListener("click", () => {
+  events.filter(e => e.status === "saved").forEach((e, i) => setTimeout(() => saveCsv(e), i * 400));
+});
+$("events-clear").addEventListener("click", () => {
+  if (!confirm("Remove all flagged events and their data from this phone? Save the CSVs first if you need them.")) return;
+  for (const e of events) localStorage.removeItem(`moose_csv_${e.id}`);
+  events = []; saveEvents(); renderEvents();
+});
+
+function eventsText() {
+  if (!events.length) return [];
+  const out = [`Flagged events (${events.length}); peak time is relative to the flag; |a| trace in g every 50 ms around the peak:`];
+  events.forEach((e, i) => {
+    const head = `#${i + 1} ${e.label}${e.note ? ` "${e.note}"` : ""} at ${clock(e.t)}`;
+    if (e.status === "saved") {
+      const m = e.sum;
+      out.push(`${head}: peak |a| ${m.peakG.toFixed(1)} g at ${m.peakAt.toFixed(2)} s, max axis ${m.axisG.toFixed(1)} g, ` +
+               `records at 16 g limit ${m.clipped}${e.partial ? `, only ${e.partial} s recorded` : ""}`);
+      out.push(`  trace from ${m.traceFrom.toFixed(1)} s rel. peak: ${m.trace}`);
+    } else {
+      out.push(`${head}: ${e.status === "pending" ? "not downloaded yet" : `not recorded (${e.why})`}`);
+    }
+  });
+  return out;
+}
+
 /* ---------- Copy results (for pasting into a chat) ---------- */
 function resultsText() {
   const now = performance.now() / 1000;
@@ -436,6 +645,7 @@ function resultsText() {
       `avg ${avg.toFixed(1)}, max ${Math.max(...recent).toFixed(1)}`);
     lines.push(`Trace: ${recent.map(v => v.toFixed(1)).join(" ")}`);
   }
+  lines.push(...eventsText());
   return lines.join("\n");
 }
 $("copy-results").addEventListener("click", async () => {
@@ -614,7 +824,8 @@ async function runUpdate() {
       body.data = img.subarray(off, off + n);
       let rsp;
       for (let attempt = 0; ; attempt++) {
-        try { rsp = await smpRequest(SMP_WRITE, GRP_IMG, 1, body); break; }
+        // The first packet can wait while the lights erase the old image in slot 1.
+        try { rsp = await smpRequest(SMP_WRITE, GRP_IMG, 1, body, off === 0 ? 30000 : 8000); break; }
         catch (e) { if (attempt >= 2 || !device.gatt.connected) throw e; await sleep(500); }
       }
       if ((rsp.rc ?? 0) !== 0 || typeof rsp.off !== "number") throw new Error(`the lights refused the update (rc ${rsp.rc})`);
@@ -798,7 +1009,7 @@ function onLive(e) {
 function setStatus(text, connected) {
   $("status-text").textContent = text;
   $("status").classList.toggle("connected", !!connected);
-  for (const id of ["live-card", "peak-card", "share-card", "settings-card"]) $(id).classList.toggle("disabled-group", !connected);
+  for (const id of ["live-card", "peak-card", "settings-card"]) $(id).classList.toggle("disabled-group", !connected);
 }
 function showError(msg) { $("error").textContent = msg; }
 
@@ -825,6 +1036,12 @@ async function connect(quiet = false) {
       smpChar.addEventListener("characteristicvaluechanged", onSmpNotify);
     } catch { smpChar = null; } // older build without BLE updates
     buildChar = await svc.getCharacteristic(uuid(10));
+    try {
+      traceInfoChar = await svc.getCharacteristic(TRACE_INFO);
+      traceDataChar = await svc.getCharacteristic(TRACE_DATA);
+      traceDataChar.addEventListener("characteristicvaluechanged", onTraceData);
+      await gatt(() => traceDataChar.startNotifications());
+    } catch { traceInfoChar = traceDataChar = null; } // build without recording
     runningBuild = new TextDecoder().decode(await gatt(() => buildChar.readValue()));
     renderFw();
     await readAll();
@@ -835,6 +1052,7 @@ async function connect(quiet = false) {
     await gatt(() => liveChar.startNotifications());
     setStatus(device.name || "Connected", true);
     if (!updating) fwStatus("");
+    syncEvents();
     $("connect").textContent = "Disconnect";
     $("connect-help").textContent = "Connected. Changes save automatically.";
   } catch (err) {
@@ -849,6 +1067,7 @@ async function connect(quiet = false) {
 function onDisconnected() {
   chars = {}; liveChar = null; peakChar = null; peakResetChar = null;
   smpChar = null; buildChar = null; runningBuild = null;
+  traceInfoChar = traceDataChar = null; traceRx = null;
   renderFw();
   setStatus("Disconnected", false);
   $("connect").textContent = "Reconnect";
@@ -862,6 +1081,7 @@ $("connect").addEventListener("click", () => {
 
 buildSettings();
 renderSettings();
+renderEvents();
 loadPublishedFw();
 
 /* #demo: simulated data for previewing the layout without a device. */

@@ -21,6 +21,7 @@
 
 #include "light_settings.h"
 #include "peak.h"
+#include "trace.h"
 
 /* Defaults = v1 LED mode 3 */
 struct light_settings light_settings = {
@@ -155,6 +156,8 @@ int light_settings_load(void)
 #define UUID_PEAK_RESET BT_UUID_DECLARE_128(MOOSE_UUID(8))
 /* MOOSE_UUID(9) was "enter AdaDFU update mode"; retired (updates use SMP). */
 #define UUID_BUILD      BT_UUID_DECLARE_128(MOOSE_UUID(10))
+#define UUID_TRACE_INFO BT_UUID_DECLARE_128(MOOSE_UUID(11))
+#define UUID_TRACE_DATA BT_UUID_DECLARE_128(MOOSE_UUID(12))
 
 /* Presentation formats (Bluetooth Assigned Numbers: formats and units) */
 #define FMT_UINT8      0x04
@@ -289,6 +292,128 @@ static ssize_t read_build(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 	BT_GATT_CUD(_name, BT_GATT_PERM_READ),                                       \
 	BT_GATT_CPF(_cpf)
 
+/* ---------- Recording (trace.c) ----------
+ * 11 (read): u32 now_ms, u32 oldest_slot, u32 newest_slot, u32 count; a slot
+ *    is 10 ms of uptime. The page aligns its clock to now_ms.
+ * 12 (write u32 start_slot + u16 count; notify): the lights send the records
+ *    as notifications, each u32 first_slot + n x (i16 x, y, z in 0.01 m/s^2),
+ *    then u32 0xFFFFFFFF to end. A new request cancels the one in progress.
+ */
+static ssize_t read_trace_info(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			       void *buf, uint16_t len, uint16_t offset)
+{
+	struct trace_info ti;
+	uint8_t raw[16];
+
+	trace_get_info(&ti);
+	sys_put_le32(ti.now_ms, raw);
+	sys_put_le32(ti.oldest_slot, raw + 4);
+	sys_put_le32(ti.newest_slot, raw + 8);
+	sys_put_le32(ti.count, raw + 12);
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, raw, sizeof(raw));
+}
+
+static struct k_spinlock trace_req_lock;
+static uint32_t trace_req_slot, trace_req_count;
+static struct bt_conn *trace_req_conn;
+static atomic_t trace_req_gen;
+static K_SEM_DEFINE(trace_req_sem, 0, 1);
+static bool trace_subscribed;
+static const struct bt_gatt_attr *trace_data_attr;
+
+static void trace_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
+{
+	trace_subscribed = (value == BT_GATT_CCC_NOTIFY);
+}
+
+static ssize_t write_trace_req(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			       const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	if (offset != 0 || len != 6) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+	k_spinlock_key_t key = k_spin_lock(&trace_req_lock);
+
+	trace_req_slot = sys_get_le32(buf);
+	trace_req_count = sys_get_le16((const uint8_t *)buf + 4);
+	if (trace_req_conn) {
+		bt_conn_unref(trace_req_conn);
+	}
+	trace_req_conn = bt_conn_ref(conn);
+	atomic_inc(&trace_req_gen);
+	k_spin_unlock(&trace_req_lock, key);
+	k_sem_give(&trace_req_sem);
+	return len;
+}
+
+#define TRACE_PER_NOTIFY_MAX 40
+
+static int trace_notify(struct bt_conn *conn, const void *data, uint16_t len)
+{
+	for (int tries = 0; tries < 1000; tries++) {
+		int err = bt_gatt_notify(conn, trace_data_attr, data, len);
+
+		if (err != -ENOMEM) {
+			return err;
+		}
+		k_msleep(2); /* TX buffers full: wait for the link */
+	}
+	return -ETIMEDOUT;
+}
+
+static void trace_tx(void *p1, void *p2, void *p3)
+{
+	static int16_t recs[TRACE_PER_NOTIFY_MAX][3];
+	static uint8_t pkt[4 + TRACE_PER_NOTIFY_MAX * 6];
+
+	while (1) {
+		k_sem_take(&trace_req_sem, K_FOREVER);
+
+		k_spinlock_key_t key = k_spin_lock(&trace_req_lock);
+		uint32_t slot = trace_req_slot;
+		uint32_t left = trace_req_count;
+		atomic_val_t gen = atomic_get(&trace_req_gen);
+		struct bt_conn *conn = trace_req_conn ? bt_conn_ref(trace_req_conn) : NULL;
+
+		k_spin_unlock(&trace_req_lock, key);
+		if (!conn) {
+			continue;
+		}
+
+		uint16_t mtu = bt_gatt_get_mtu(conn);
+		uint32_t per = mtu > 13 ? (mtu - 3 - 4) / 6 : 1;
+		int err = 0;
+
+		per = MIN(per, TRACE_PER_NOTIFY_MAX);
+		while (left && trace_subscribed && atomic_get(&trace_req_gen) == gen) {
+			uint32_t n = trace_read(slot, MIN(per, left), recs);
+
+			if (n == 0) {
+				break;
+			}
+			sys_put_le32(slot, pkt);
+			for (uint32_t i = 0; i < n; i++) {
+				sys_put_le16((uint16_t)recs[i][0], pkt + 4 + i * 6);
+				sys_put_le16((uint16_t)recs[i][1], pkt + 6 + i * 6);
+				sys_put_le16((uint16_t)recs[i][2], pkt + 8 + i * 6);
+			}
+			err = trace_notify(conn, pkt, 4 + n * 6);
+			if (err) {
+				break;
+			}
+			slot += n;
+			left -= n;
+		}
+		if (!err && trace_subscribed && atomic_get(&trace_req_gen) == gen) {
+			sys_put_le32(0xFFFFFFFF, pkt);
+			(void)trace_notify(conn, pkt, 4);
+		}
+		bt_conn_unref(conn);
+	}
+}
+
+K_THREAD_DEFINE(trace_tx_thread, 1024, trace_tx, NULL, NULL, NULL, 8, 0, 0);
+
 BT_GATT_SERVICE_DEFINE(moose_svc,
 	BT_GATT_PRIMARY_SERVICE(UUID_SERVICE),
 	SETTING_CHRC(UUID_BRIGHTNESS, SET_BRIGHTNESS, "Brightness (1-255)", &cpf_level),
@@ -311,6 +436,13 @@ BT_GATT_SERVICE_DEFINE(moose_svc,
 	BT_GATT_CHARACTERISTIC(UUID_BUILD, BT_GATT_CHRC_READ,
 			       BT_GATT_PERM_READ, read_build, NULL, NULL),
 	BT_GATT_CUD("Firmware build", BT_GATT_PERM_READ),
+	BT_GATT_CHARACTERISTIC(UUID_TRACE_INFO, BT_GATT_CHRC_READ,
+			       BT_GATT_PERM_READ, read_trace_info, NULL, NULL),
+	BT_GATT_CUD("Recording info", BT_GATT_PERM_READ),
+	BT_GATT_CHARACTERISTIC(UUID_TRACE_DATA, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_NOTIFY,
+			       BT_GATT_PERM_WRITE, NULL, write_trace_req, NULL),
+	BT_GATT_CCC(trace_ccc_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+	BT_GATT_CUD("Recording data (write u32 slot + u16 count)", BT_GATT_PERM_READ),
 );
 
 static const struct bt_gatt_attr *live_accel_attr;
@@ -377,6 +509,7 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	printk("BLE: disconnected (0x%02x)\n", reason);
 	live_accel_subscribed = false;
 	peak_subscribed = false;
+	trace_subscribed = false;
 }
 
 /* The connection object is free again: advertise for the next one. */
@@ -403,6 +536,8 @@ int ble_start(void)
 	live_accel_attr = bt_gatt_find_by_uuid(moose_svc.attrs, moose_svc.attr_count,
 					       UUID_LIVE_ACCEL);
 	peak_attr = bt_gatt_find_by_uuid(moose_svc.attrs, moose_svc.attr_count, UUID_PEAK);
+	trace_data_attr = bt_gatt_find_by_uuid(moose_svc.attrs, moose_svc.attr_count,
+					       UUID_TRACE_DATA);
 	k_work_submit(&adv_work);
 	return 0;
 }

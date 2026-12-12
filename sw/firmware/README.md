@@ -34,6 +34,14 @@ tap the up-arrow, pick UINT8 or UINT16, enter a decimal number).
 | LED2 hue offset | UINT16 | 0–359 | 180 | degrees from LED1 |
 | Live accel (read/notify) | UINT16 | — | — | filtered \|a\|, 0.1 m/s², 10 Hz; use it to pick min/max |
 
+| Recording info (read) | 16 bytes | — | — | u32 uptime ms, u32 oldest slot, u32 newest slot, u32 count (slot = 10 ms of uptime) |
+| Recording data (write, notify) | 6 bytes | — | — | write u32 start slot + u16 count; notifies u32 slot + n × (i16 x, y, z in 0.01 m/s²), then u32 0xFFFFFFFF |
+
+The lights keep the last ~4 minutes of acceleration in RAM (`src/trace.c`; 100 Hz, each record the
+strongest 1 kHz sample of its 10 ms, so spikes keep their height; lost at power-off). The tuner
+page's flag buttons (Catch / Miss / Other) store the phone time; on connect the page downloads the
+15 s before each flag and saves it as a v1-format CSV plus a summary in Copy results.
+
 Writes apply immediately and are saved to flash (they survive power-off and reflashing).
 Out-of-range values are rejected. There is no pairing yet, so anyone nearby with a BLE app can
 change the settings while the device is on (but can't install firmware: updates must be signed).
