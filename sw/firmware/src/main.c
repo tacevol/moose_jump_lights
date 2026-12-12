@@ -1,7 +1,8 @@
 /*
  * Moose jump lights, v2 firmware (Zephyr / nRF Connect SDK).
  *
- * - Reads the onboard 6-axis IMU at ~100 Hz.
+ * - Samples the onboard IMU at ~1 kHz (+/-16 g) in its own thread, recording
+ *   peak acceleration (peak.c); the lights update at 100 Hz from it.
  * - Drives two WS2812B LEDs with v1's "LED mode 3": low-pass filtered
  *   acceleration magnitude mapped to hue (blue at rest -> red at high
  *   effort), LED2 shown 180 degrees from LED1 (complementary).
@@ -13,6 +14,7 @@
 #include <math.h>
 #include <string.h>
 
+#include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
@@ -27,8 +29,12 @@
 #include <zephyr/sys/printk.h>
 
 #include "light_settings.h"
+#include "peak.h"
 
-#define SAMPLE_PERIOD_MS 10   /* ~100 Hz, same as v1 */
+#define SAMPLE_PERIOD_MS 10   /* light update rate: ~100 Hz, same as v1 */
+#define IMU_ODR_HZ       1666 /* sensor output rate */
+#define SAMPLER_PERIOD_US 1000 /* read the sensor at ~1 kHz for peaks */
+#define PEAK_REPORT_EVERY 100 /* peak stats to the phone every N loops (1 s) */
 #define LONG_PRESS_MS    500  /* hold S1 this long to power off */
 #define PRINT_EVERY      50   /* print a reading every N samples (0.5 s) */
 #define BLE_REPORT_EVERY 10   /* live accel to the phone every N samples (0.1 s) */
@@ -121,7 +127,7 @@ static int imu_setup(void)
 		return err;
 	}
 
-	struct sensor_value odr = { .val1 = 104 };
+	struct sensor_value odr = { .val1 = IMU_ODR_HZ };
 	struct sensor_value fs;
 
 	sensor_g_to_ms2(16, &fs);
@@ -155,6 +161,65 @@ static int imu_read(float *ax, float *ay, float *az)
 	return 0;
 }
 
+/* ---------- 1 kHz sampler: peaks + latest sample for the lights ---------- */
+
+#define SAMPLER_PRIORITY 5 /* above main (CONFIG_MAIN_THREAD_PRIORITY=7) */
+
+K_THREAD_STACK_DEFINE(sampler_stack, 1536);
+static struct k_thread sampler_thread;
+static struct k_spinlock latest_lock;
+static float latest[3];
+static bool latest_valid;
+static int sampler_err;
+
+static void sampler(void *p1, void *p2, void *p3)
+{
+	struct k_timer tick;
+
+	k_timer_init(&tick, NULL, NULL);
+	k_timer_start(&tick, K_USEC(SAMPLER_PERIOD_US), K_USEC(SAMPLER_PERIOD_US));
+
+	while (1) {
+		float a[3];
+
+		k_timer_status_sync(&tick);
+		sampler_err = imu_read(&a[0], &a[1], &a[2]);
+		if (sampler_err) {
+			continue;
+		}
+		peak_update(a[0], a[1], a[2]);
+
+		k_spinlock_key_t key = k_spin_lock(&latest_lock);
+
+		memcpy(latest, a, sizeof(latest));
+		latest_valid = true;
+		k_spin_unlock(&latest_lock, key);
+	}
+}
+
+static bool latest_get(float a[3])
+{
+	k_spinlock_key_t key = k_spin_lock(&latest_lock);
+	bool valid = latest_valid;
+
+	memcpy(a, latest, sizeof(latest));
+	k_spin_unlock(&latest_lock, key);
+	return valid;
+}
+
+static void print_peak(void)
+{
+	struct peak_stats p;
+
+	peak_get(&p);
+	printk("Peak: |a| %.1f g, axis %.1f g; events >8 g: %u, >12 g: %u, "
+	       "hit 16 g limit: %u (%u samples); %u samples in %u s (%u Hz)\n",
+	       (double)(p.max_mag / G_MS2), (double)(p.max_axis / G_MS2),
+	       p.events_8g, p.events_12g, p.events_clipped, p.clipped_samples,
+	       p.samples, p.elapsed_ms / 1000,
+	       p.elapsed_ms ? (unsigned int)(p.samples * 1000ULL / p.elapsed_ms) : 0);
+}
+
 static void wait_for_release(void)
 {
 	while (gpio_pin_get_dt(&button) > 0) {
@@ -177,45 +242,80 @@ static void print_banner_on_connect(void)
 	if (dtr && !last_dtr) {
 		struct light_settings cfg = light_settings;
 
-		printk("\n=== Moose lights ===\n"
+		printk("\n=== Moose lights (build %s) ===\n"
 		       "LEDs on %lld ms after boot. Hold S1 %d ms to power off; "
 		       "send BOOTLOADER for the bootloader.\n"
 		       "BLE name \"%s\". Settings: brightness %u, accel %u..%u (0.1 m/s^2), "
 		       "smoothing %u%%, hue offset %u deg\n",
-		       leds_on_ms, LONG_PRESS_MS, CONFIG_BT_DEVICE_NAME,
+		       FW_BUILD_ID, leds_on_ms, LONG_PRESS_MS, CONFIG_BT_DEVICE_NAME,
 		       cfg.brightness, cfg.accel_min, cfg.accel_max,
 		       cfg.smoothing, cfg.hue_offset);
+		print_peak();
 	}
 	last_dtr = dtr;
 }
 
-/* Send "BOOTLOADER" + newline over the serial console to reboot into the UF2
- * bootloader (the XIAO-SENSE drive), so flashing doesn't need a reset
- * double-tap. A whole word, not one character: hosts probe new serial ports
- * (e.g. ModemManager's AT commands), and a stray byte must not trigger it.
+/* Serial commands (a whole word + newline, so stray bytes from hosts probing
+ * new serial ports, e.g. ModemManager's AT commands, can't trigger them):
+ *   BOOTLOADER  reboot into the UF2 bootloader (the XIAO-SENSE drive)
+ *   OTADFU      reboot into the bootloader's BLE update mode
  */
 #define UF2_BOOTLOADER_MAGIC 0x57
-#define BOOTLOADER_CMD       "BOOTLOADER"
+#define OTA_DFU_MAGIC        0xA8 /* Adafruit bootloader DFU_MAGIC_OTA_RESET */
+
+/*
+ * After a BLE update the Adafruit bootloader jumps straight into the app
+ * without a reset, leaving the chip as its SoftDevice left it, and Zephyr
+ * hangs during startup. So before entering BLE update mode, leave a marker in
+ * GPREGRET2 (kept across resets, never touched by the bootloader); the first
+ * boot that sees it clears it and does one clean reset.
+ */
+#define OTA_PENDING_MARKER 0x5A
+
+static int clean_boot_after_ota(void)
+{
+	if (nrf_power_gpregret_get(NRF_POWER, 1) == OTA_PENDING_MARKER) {
+		nrf_power_gpregret_set(NRF_POWER, 1, 0);
+		NVIC_SystemReset();
+	}
+	return 0;
+}
+
+SYS_INIT(clean_boot_after_ota, EARLY, 0);
+
+void reboot_to_bootloader(uint8_t magic)
+{
+	printk("Rebooting into the bootloader (%s)\n",
+	       magic == OTA_DFU_MAGIC ? "BLE update mode" : "UF2 drive");
+	leds_off();
+	peak_save();
+	k_msleep(100);
+	if (magic == OTA_DFU_MAGIC) {
+		nrf_power_gpregret_set(NRF_POWER, 1, OTA_PENDING_MARKER);
+	}
+	nrf_power_gpregret_set(NRF_POWER, 0, magic);
+	sys_reboot(SYS_REBOOT_COLD);
+}
 
 static void check_console_command(void)
 {
-	static size_t matched;
+	static char line[16];
+	static size_t len;
 	unsigned char c;
 
 	while (uart_poll_in(console, &c) == 0) {
-		if (matched == sizeof(BOOTLOADER_CMD) - 1) {
-			if (c == '\r' || c == '\n') {
-				printk("Rebooting into UF2 bootloader\n");
-				leds_off();
-				k_msleep(100);
-				nrf_power_gpregret_set(NRF_POWER, 0, UF2_BOOTLOADER_MAGIC);
-				sys_reboot(SYS_REBOOT_COLD);
+		if (c == '\r' || c == '\n') {
+			line[len] = '\0';
+			if (strcmp(line, "BOOTLOADER") == 0) {
+				reboot_to_bootloader(UF2_BOOTLOADER_MAGIC);
+			} else if (strcmp(line, "OTADFU") == 0) {
+				reboot_to_bootloader(OTA_DFU_MAGIC);
 			}
-			matched = 0;
-		} else if (c == BOOTLOADER_CMD[matched]) {
-			matched++;
+			len = 0;
+		} else if (len < sizeof(line) - 1) {
+			line[len++] = c;
 		} else {
-			matched = (c == BOOTLOADER_CMD[0]) ? 1 : 0;
+			len = 0; /* too long: not a command */
 		}
 	}
 }
@@ -249,6 +349,7 @@ static void power_off(void)
 {
 	printk("Powering off (press S1 to wake)\n");
 	leds_off();
+	peak_save();
 
 	/* SENSE wakes on the level, so arm it only once S1 is released. */
 	wait_for_release();
@@ -312,6 +413,11 @@ int main(void)
 	if (imu_setup() < 0) {
 		fatal("IMU not ready", true);
 	}
+	peak_load();
+	k_thread_create(&sampler_thread, sampler_stack,
+			K_THREAD_STACK_SIZEOF(sampler_stack), sampler,
+			NULL, NULL, NULL, SAMPLER_PRIORITY, 0, K_NO_WAIT);
+	k_thread_name_set(&sampler_thread, "imu_sampler");
 	ble_start();
 
 	/* The press that woke us (or a press held through boot) must be
@@ -322,26 +428,30 @@ int main(void)
 	uint32_t n = 0;
 
 	while (1) {
-		float ax, ay, az;
+		float a[3];
 
-		int err = imu_read(&ax, &ay, &az);
-
-		if (err) {
+		if (!latest_get(a)) {
 			if (++n % PRINT_EVERY == 0) {
-				printk("IMU read error %d\n", err);
+				printk("No IMU samples yet (last error %d)\n", sampler_err);
 			}
 		} else {
-			float mag = sqrtf(ax * ax + ay * ay + az * az);
+			float mag = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
 			float filtered = leds_update(mag);
 
 			++n;
 			if (n % BLE_REPORT_EVERY == 0) {
 				ble_report_accel(filtered);
 			}
+			if (n % PEAK_REPORT_EVERY == 0) {
+				ble_report_peak();
+			}
 			if (n % PRINT_EVERY == 0) {
 				printk("a = %7.2f %7.2f %7.2f  |a| = %6.2f m/s^2\n",
-				       (double)ax, (double)ay, (double)az,
+				       (double)a[0], (double)a[1], (double)a[2],
 				       (double)mag);
+			}
+			if (n % (PRINT_EVERY * 10) == 0) {
+				print_peak();
 			}
 		}
 
@@ -355,6 +465,7 @@ int main(void)
 			held_ms = 0;
 		}
 
+		peak_maybe_save();
 		print_banner_on_connect();
 		check_console_command();
 		k_msleep(SAMPLE_PERIOD_MS);

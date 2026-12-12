@@ -20,6 +20,7 @@
 #include <zephyr/sys/printk.h>
 
 #include "light_settings.h"
+#include "peak.h"
 
 /* Defaults = v1 LED mode 3 */
 struct light_settings light_settings = {
@@ -150,6 +151,10 @@ int light_settings_load(void)
 #define UUID_SMOOTHING  BT_UUID_DECLARE_128(MOOSE_UUID(4))
 #define UUID_HUE_OFFSET BT_UUID_DECLARE_128(MOOSE_UUID(5))
 #define UUID_LIVE_ACCEL BT_UUID_DECLARE_128(MOOSE_UUID(6))
+#define UUID_PEAK       BT_UUID_DECLARE_128(MOOSE_UUID(7))
+#define UUID_PEAK_RESET BT_UUID_DECLARE_128(MOOSE_UUID(8))
+#define UUID_UPDATE     BT_UUID_DECLARE_128(MOOSE_UUID(9))
+#define UUID_BUILD      BT_UUID_DECLARE_128(MOOSE_UUID(10))
 
 /* Presentation formats (Bluetooth Assigned Numbers: formats and units) */
 #define FMT_UINT8      0x04
@@ -222,6 +227,82 @@ static void live_accel_ccc_changed(const struct bt_gatt_attr *attr, uint16_t val
 	live_accel_subscribed = (value == BT_GATT_CCC_NOTIFY);
 }
 
+/* Peak stats, 20 bytes little-endian (fits one notification at the default
+ * MTU): u16 max |a| (0.1 m/s^2), u16 max axis (0.1 m/s^2), u32 samples,
+ * u32 clipped samples, u16 events >8 g, u16 events >12 g,
+ * u16 events at the 16 g limit, u16 seconds since reset.
+ */
+#define PEAK_LEN 20
+
+static void peak_encode(uint8_t out[PEAK_LEN])
+{
+	struct peak_stats p;
+
+	peak_get(&p);
+	sys_put_le16((uint16_t)MIN(p.max_mag * 10.0f + 0.5f, 65535.0f), &out[0]);
+	sys_put_le16((uint16_t)MIN(p.max_axis * 10.0f + 0.5f, 65535.0f), &out[2]);
+	sys_put_le32(p.samples, &out[4]);
+	sys_put_le32(p.clipped_samples, &out[8]);
+	sys_put_le16(p.events_8g, &out[12]);
+	sys_put_le16(p.events_12g, &out[14]);
+	sys_put_le16(p.events_clipped, &out[16]);
+	sys_put_le16((uint16_t)MIN(p.elapsed_ms / 1000, 65535U), &out[18]);
+}
+
+static bool peak_subscribed;
+
+static ssize_t read_peak(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			 void *buf, uint16_t len, uint16_t offset)
+{
+	uint8_t raw[PEAK_LEN];
+
+	peak_encode(raw);
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, raw, sizeof(raw));
+}
+
+static void peak_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
+{
+	peak_subscribed = (value == BT_GATT_CCC_NOTIFY);
+}
+
+static ssize_t write_peak_reset(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+				const void *buf, uint16_t len, uint16_t offset,
+				uint8_t flags)
+{
+	peak_reset();
+	printk("BLE: peak stats reset\n");
+	return len;
+}
+
+/* Writing 0xA8 reboots into the bootloader's BLE update mode ("AdaDFU").
+ * Delayed so the write response reaches the phone first.
+ */
+static void enter_update_mode(struct k_work *work)
+{
+	reboot_to_bootloader(0xA8);
+}
+
+static K_WORK_DELAYABLE_DEFINE(update_work, enter_update_mode);
+
+static ssize_t write_update(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			    const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	if (offset != 0 || len != 1 || *(const uint8_t *)buf != 0xA8) {
+		return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+	}
+	printk("BLE: entering update mode\n");
+	k_work_schedule(&update_work, K_MSEC(300));
+	return len;
+}
+
+static ssize_t read_build(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			  void *buf, uint16_t len, uint16_t offset)
+{
+	static const char build[] = FW_BUILD_ID;
+
+	return bt_gatt_attr_read(conn, attr, buf, len, offset, build, sizeof(build) - 1);
+}
+
 #define SETTING_CHRC(_uuid, _idx, _name, _cpf)                                   \
 	BT_GATT_CHARACTERISTIC(_uuid, BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,        \
 			       BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,               \
@@ -242,9 +323,33 @@ BT_GATT_SERVICE_DEFINE(moose_svc,
 	BT_GATT_CCC(live_accel_ccc_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 	BT_GATT_CUD("Live accel, filtered (0.1 m/s2)", BT_GATT_PERM_READ),
 	BT_GATT_CPF(&cpf_accel),
+	BT_GATT_CHARACTERISTIC(UUID_PEAK, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+			       BT_GATT_PERM_READ, read_peak, NULL, NULL),
+	BT_GATT_CCC(peak_ccc_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+	BT_GATT_CUD("Peak stats (see README)", BT_GATT_PERM_READ),
+	BT_GATT_CHARACTERISTIC(UUID_PEAK_RESET, BT_GATT_CHRC_WRITE,
+			       BT_GATT_PERM_WRITE, NULL, write_peak_reset, NULL),
+	BT_GATT_CUD("Reset peak stats (write any byte)", BT_GATT_PERM_READ),
+	BT_GATT_CHARACTERISTIC(UUID_UPDATE, BT_GATT_CHRC_WRITE,
+			       BT_GATT_PERM_WRITE, NULL, write_update, NULL),
+	BT_GATT_CUD("Enter BLE update mode (write 0xA8)", BT_GATT_PERM_READ),
+	BT_GATT_CHARACTERISTIC(UUID_BUILD, BT_GATT_CHRC_READ,
+			       BT_GATT_PERM_READ, read_build, NULL, NULL),
+	BT_GATT_CUD("Firmware build", BT_GATT_PERM_READ),
 );
 
 static const struct bt_gatt_attr *live_accel_attr;
+static const struct bt_gatt_attr *peak_attr;
+
+void ble_report_peak(void)
+{
+	if (peak_subscribed && peak_attr) {
+		uint8_t raw[PEAK_LEN];
+
+		peak_encode(raw);
+		(void)bt_gatt_notify(NULL, peak_attr, raw, sizeof(raw));
+	}
+}
 
 void ble_report_accel(float filtered_mag)
 {
@@ -296,6 +401,7 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 {
 	printk("BLE: disconnected (0x%02x)\n", reason);
 	live_accel_subscribed = false;
+	peak_subscribed = false;
 }
 
 /* The connection object is free again: advertise for the next one. */
@@ -321,6 +427,7 @@ int ble_start(void)
 
 	live_accel_attr = bt_gatt_find_by_uuid(moose_svc.attrs, moose_svc.attr_count,
 					       UUID_LIVE_ACCEL);
+	peak_attr = bt_gatt_find_by_uuid(moose_svc.attrs, moose_svc.attr_count, UUID_PEAK);
 	k_work_submit(&adv_work);
 	return 0;
 }

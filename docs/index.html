@@ -114,6 +114,11 @@
   }
   input[type="range"] { flex: 1; min-height: 40px; accent-color: var(--accent); }
   .actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+  .stats { width: 100%; border-collapse: collapse; margin-top: 10px; font-variant-numeric: tabular-nums; }
+  .stats td { padding: 8px 0; border-top: 1px solid var(--grid); }
+  .stats td:last-child { text-align: right; font-weight: 600; }
+  .progress { height: 8px; border-radius: 4px; background: var(--grid); margin-top: 12px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--accent); border-radius: 4px; transition: width 0.2s; }
   .disabled-group { opacity: 0.45; pointer-events: none; }
   footer { font-size: 13px; color: var(--ink-2); margin-top: 16px; }
 </style>
@@ -156,12 +161,48 @@
     <p class="chart-note">Set <b>blue</b> near your dog's resting/trotting value and <b>red</b> near a hard sprint or jump.</p>
   </section>
 
+  <section class="card disabled-group" id="peak-card" aria-label="Peak capture">
+    <div class="live-top">
+      <div>
+        <div class="label">Peak capture (saved on the device)</div>
+        <div class="hero"><span id="peak-mag">–</span> <small>g peak</small></div>
+      </div>
+      <div class="peak" id="peak-time">–</div>
+    </div>
+    <table class="stats">
+      <tr><td>Highest single axis</td><td id="peak-axis">–</td></tr>
+      <tr><td>Events over 8 g</td><td id="peak-ev8">–</td></tr>
+      <tr><td>Events over 12 g</td><td id="peak-ev12">–</td></tr>
+      <tr><td>Events at the ±16 g limit</td><td id="peak-evclip">–</td></tr>
+    </table>
+    <p class="chart-note" id="peak-verdict"></p>
+    <div class="actions"><button class="secondary" id="peak-reset">Reset peaks</button></div>
+  </section>
+
+  <section class="card disabled-group" id="share-card" aria-label="Share results">
+    <div class="connect-row">
+      <button id="copy-results">Copy results</button>
+      <p id="copy-help">Copies build, settings, peaks and the last 15 s as text, to paste into a chat.</p>
+    </div>
+  </section>
+
+  <section class="card" id="fw-card" aria-label="Firmware">
+    <div class="label">Firmware</div>
+    <table class="stats">
+      <tr><td>On the device</td><td id="fw-running">–</td></tr>
+      <tr><td>Published</td><td id="fw-available">–</td></tr>
+    </table>
+    <div class="progress" id="fw-progress" hidden><div id="fw-bar"></div></div>
+    <p class="chart-note" id="fw-status"></p>
+    <div class="actions"><button class="secondary" id="fw-update" disabled>Update firmware</button></div>
+  </section>
+
   <section class="card disabled-group" id="settings-card" aria-label="Settings">
     <div id="settings"></div>
     <div class="actions"><button class="secondary" id="reset">Reset to defaults</button></div>
   </section>
 
-  <footer>Changes apply instantly and are saved on the device. Needs a browser with Web Bluetooth (Chrome on Android).</footer>
+  <footer>Changes apply instantly and are saved on the device. Needs a browser with Web Bluetooth (Chrome or Vanadium on Android).</footer>
 </main>
 
 <script>
@@ -170,6 +211,8 @@
 const uuid = n => `6d6f6f73-6500-4c69-9874-5f5f${n.toString(16).padStart(8, "0")}`;
 const SERVICE = uuid(0);
 const LIVE = uuid(6);
+const PEAK = uuid(7), PEAK_RESET = uuid(8);
+const G = 9.80665;
 
 /* Matches src/ble_settings.c. Raw device units; `scale` converts to display. */
 const SETTINGS = [
@@ -199,7 +242,8 @@ function responseMs(pct) {
 }
 
 const $ = id => document.getElementById(id);
-let device = null, chars = {}, liveChar = null;
+let device = null, chars = {}, liveChar = null, peakChar = null, peakResetChar = null;
+let updateChar = null, buildChar = null, runningBuild = null, publishedFw = null, lastPeak = null;
 const values = Object.fromEntries(SETTINGS.map(s => [s.key, s.def]));
 
 /* ---------- GATT: one operation at a time ---------- */
@@ -321,6 +365,194 @@ $("reset").addEventListener("click", async () => {
   renderSettings();
   for (const s of SETTINGS) await writeNow(s.key);
 });
+
+/* ---------- Peak capture ---------- */
+function onPeak(e) { renderPeak(e.target.value); }
+function renderPeak(dv) {
+  lastPeak = dv;
+  const mag = dv.getUint16(0, true) / 10 / G, axis = dv.getUint16(2, true) / 10 / G;
+  const ev8 = dv.getUint16(12, true), ev12 = dv.getUint16(14, true), evclip = dv.getUint16(16, true);
+  const secs = dv.getUint16(18, true), clipped = dv.getUint32(8, true);
+  $("peak-mag").textContent = mag.toFixed(1);
+  $("peak-axis").textContent = `${axis.toFixed(1)} g`;
+  $("peak-ev8").textContent = ev8;
+  $("peak-ev12").textContent = ev12;
+  $("peak-evclip").textContent = evclip;
+  const m = Math.floor(secs / 60);
+  $("peak-time").textContent = `over ${m ? `${m} min ` : ""}${secs % 60} s on`;
+  $("peak-verdict").textContent = evclip
+    ? `Hit the ±16 g limit ${evclip} time${evclip > 1 ? "s" : ""} (${clipped} samples): real peaks are higher. Consider the ±32 g IMU.`
+    : ev8 ? "Never reached the ±16 g limit: the planned ±16 g IMU is enough so far." : "";
+}
+$("peak-reset").addEventListener("click", async () => {
+  if (!peakResetChar || !confirm("Clear the saved peaks on the device?")) return;
+  await gatt(() => peakResetChar.writeValueWithResponse(Uint8Array.of(1)));
+  renderPeak(await gatt(() => peakChar.readValue()));
+});
+
+/* ---------- Copy results (for pasting into a chat) ---------- */
+function resultsText() {
+  const now = performance.now() / 1000;
+  const recent = samples.filter(x => now - x.t <= HISTORY_S).map(x => x.v);
+  const lines = [
+    `Moose Lights results, ${new Date().toLocaleString()}`,
+    `Firmware build: ${runningBuild ?? "unknown"}`,
+    `Settings: brightness ${values.brightness}/255, blue at ${(values.accel_min / 10).toFixed(1)} m/s², ` +
+      `red at ${(values.accel_max / 10).toFixed(1)} m/s², responsiveness ${values.smoothing}%, ` +
+      `LED2 offset ${values.hue_offset}°`,
+  ];
+  if (lastPeak) {
+    const d = lastPeak, g = o => (d.getUint16(o, true) / 10 / G).toFixed(1);
+    lines.push(`Peaks (since reset, ${d.getUint16(18, true)} s on, ${d.getUint32(4, true)} samples): ` +
+      `|a| ${g(0)} g, single axis ${g(2)} g; events >8 g ${d.getUint16(12, true)}, ` +
+      `>12 g ${d.getUint16(14, true)}, at 16 g limit ${d.getUint16(16, true)} ` +
+      `(${d.getUint32(8, true)} clipped samples)`);
+  }
+  if (recent.length) {
+    const avg = recent.reduce((a, b) => a + b, 0) / recent.length;
+    lines.push(`Live smoothed |a|, last ${HISTORY_S} s (m/s², 10 Hz): min ${Math.min(...recent).toFixed(1)}, ` +
+      `avg ${avg.toFixed(1)}, max ${Math.max(...recent).toFixed(1)}`);
+    lines.push(`Trace: ${recent.map(v => v.toFixed(1)).join(" ")}`);
+  }
+  return lines.join("\n");
+}
+$("copy-results").addEventListener("click", async () => {
+  const text = resultsText();
+  try {
+    await navigator.clipboard.writeText(text);
+    $("copy-help").textContent = "Copied. Paste it into the chat.";
+  } catch {
+    prompt("Copy this:", text); // clipboard blocked: let the user copy by hand
+  }
+});
+
+/* ---------- Firmware update over BLE ----------
+ * The app reboots into the Adafruit bootloader's BLE update mode ("AdaDFU"),
+ * then this page sends docs/fw/app.bin with Nordic's legacy DFU protocol.
+ */
+const DFU_SVC = "00001530-1212-efde-1523-785feabcd123";
+const DFU_CP = "00001531-1212-efde-1523-785feabcd123";
+const DFU_PKT = "00001532-1212-efde-1523-785feabcd123";
+let dfuStage = "idle"; // idle | waiting | sending
+
+async function loadPublishedFw() {
+  try {
+    const r = await fetch(`fw/fw.json?t=${Date.now()}`, { cache: "no-store" });
+    publishedFw = await r.json();
+  } catch { publishedFw = null; }
+  renderFw();
+}
+
+function renderFw() {
+  $("fw-running").textContent = runningBuild ?? (device && device.gatt.connected ? "…" : "connect to see");
+  $("fw-available").textContent = publishedFw ? publishedFw.build : "none found";
+  const btn = $("fw-update");
+  if (dfuStage === "waiting") {
+    btn.textContent = "Send update"; btn.disabled = false;
+  } else if (dfuStage === "sending") {
+    btn.textContent = "Updating…"; btn.disabled = true;
+  } else {
+    btn.textContent = "Update firmware";
+    btn.disabled = !(updateChar && publishedFw && device && device.gatt.connected);
+  }
+}
+
+function fwStatus(msg) { $("fw-status").textContent = msg; }
+
+$("fw-update").addEventListener("click", async () => {
+  if (dfuStage === "waiting") return sendUpdate();
+  const same = runningBuild && publishedFw && runningBuild === publishedFw.build;
+  if (!confirm(`${same ? "The device already runs this build. Reinstall it?" : "Install the published build?"}\n\n` +
+               `Published: ${publishedFw.build}\n\nThe lights go off for about 1–3 minutes. ` +
+               `Keep the phone close to the device.`)) return;
+  try {
+    await gatt(() => updateChar.writeValueWithResponse(Uint8Array.of(0xA8)));
+  } catch { /* the device may reboot before answering */ }
+  dfuStage = "waiting";
+  renderFw();
+  fwStatus("Device is restarting into update mode. Tap “Send update” and pick “AdaDFU”.");
+});
+
+async function sendUpdate() {
+  dfuStage = "sending"; renderFw();
+  const bar = $("fw-bar"), prog = $("fw-progress");
+  let dfuDev = null;
+  try {
+    fwStatus("Downloading firmware…");
+    const [bin, dat] = await Promise.all(["app.bin", "app.dat"].map(async f => {
+      const r = await fetch(`fw/${f}?t=${Date.now()}`, { cache: "no-store" });
+      if (!r.ok) throw new Error(`couldn't download ${f}`);
+      return new Uint8Array(await r.arrayBuffer());
+    }));
+    dfuDev = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [DFU_SVC] }, { name: "AdaDFU" }], optionalServices: [DFU_SVC],
+    });
+    fwStatus("Connecting to the bootloader…");
+    const svc = await (await dfuDev.gatt.connect()).getPrimaryService(DFU_SVC);
+    const cp = await svc.getCharacteristic(DFU_CP), pkt = await svc.getCharacteristic(DFU_PKT);
+
+    const notes = []; let wake = null;
+    cp.addEventListener("characteristicvaluechanged", e => {
+      notes.push(new Uint8Array(e.target.value.buffer.slice(0)));
+      if (wake) { wake(); wake = null; }
+    });
+    await cp.startNotifications();
+    const next = () => new Promise((resolve, reject) => {
+      if (notes.length) return resolve(notes.shift());
+      const t = setTimeout(() => reject(new Error("the device stopped responding")), 30000);
+      wake = () => { clearTimeout(t); resolve(notes.shift()); };
+    });
+    const expect = async op => {
+      for (;;) {
+        const d = await next();
+        if (d[0] === 0x10 && d[1] === op) {
+          if (d[2] !== 1) throw new Error(`update step ${op} refused (code ${d[2]})`);
+          return;
+        }
+      }
+    };
+
+    const PRN = 10;
+    await cp.writeValueWithResponse(Uint8Array.of(0x01, 0x04));            // start: application
+    const sizes = new DataView(new ArrayBuffer(12));
+    sizes.setUint32(8, bin.length, true);
+    await pkt.writeValueWithoutResponse(sizes);
+    await expect(0x01);
+    await cp.writeValueWithResponse(Uint8Array.of(0x02, 0x00));            // init packet
+    await pkt.writeValueWithoutResponse(dat);
+    await cp.writeValueWithResponse(Uint8Array.of(0x02, 0x01));
+    await expect(0x02);
+    await cp.writeValueWithResponse(Uint8Array.of(0x08, PRN, 0x00));       // receipt every PRN packets
+    await cp.writeValueWithResponse(Uint8Array.of(0x03));                  // receive firmware
+    prog.hidden = false;
+    const t0 = performance.now();
+    for (let off = 0, n = 0; off < bin.length; off += 20) {
+      await pkt.writeValueWithoutResponse(bin.slice(off, off + 20));
+      if (++n % PRN === 0) {
+        while ((await next())[0] !== 0x11) { /* wait for the receipt */ }
+        const done = Math.min(off + 20, bin.length) / bin.length;
+        bar.style.width = `${(done * 100).toFixed(1)}%`;
+        const secs = (performance.now() - t0) / 1000;
+        fwStatus(`Sending… ${Math.round(done * 100)}% (about ${Math.round(secs / done - secs)} s left)`);
+      }
+    }
+    await expect(0x03);
+    await cp.writeValueWithResponse(Uint8Array.of(0x04)); await expect(0x04); // validate
+    try { await cp.writeValueWithResponse(Uint8Array.of(0x05)); } catch { /* resets */ }
+    bar.style.width = "100%";
+    fwStatus("Update installed. The lights restart in about 10 s; then tap Reconnect.");
+    runningBuild = null;
+  } catch (err) {
+    fwStatus(err.name === "NotFoundError"
+      ? "No device picked. Tap “Send update” and pick “AdaDFU”."
+      : `Update failed: ${err.message}. Tap “Send update” to retry; the device stays in update mode.`);
+    dfuStage = "waiting"; renderFw();
+    if (dfuDev && dfuDev.gatt.connected) dfuDev.gatt.disconnect();
+    return;
+  }
+  if (dfuDev && dfuDev.gatt.connected) dfuDev.gatt.disconnect();
+  dfuStage = "idle"; prog.hidden = true; renderFw();
+}
 
 /* ---------- LED color preview (same math as the firmware) ---------- */
 function hueToRgb(h, v) {
@@ -451,7 +683,7 @@ function onLive(e) {
 function setStatus(text, connected) {
   $("status-text").textContent = text;
   $("status").classList.toggle("connected", !!connected);
-  for (const id of ["live-card", "settings-card"]) $(id).classList.toggle("disabled-group", !connected);
+  for (const id of ["live-card", "peak-card", "share-card", "settings-card"]) $(id).classList.toggle("disabled-group", !connected);
 }
 function showError(msg) { $("error").textContent = msg; }
 
@@ -471,7 +703,16 @@ async function connect() {
     const svc = await server.getPrimaryService(SERVICE);
     for (const s of SETTINGS) chars[s.key] = await svc.getCharacteristic(uuid(s.n));
     liveChar = await svc.getCharacteristic(LIVE);
+    peakChar = await svc.getCharacteristic(PEAK);
+    peakResetChar = await svc.getCharacteristic(PEAK_RESET);
+    updateChar = await svc.getCharacteristic(uuid(9));
+    buildChar = await svc.getCharacteristic(uuid(10));
+    runningBuild = new TextDecoder().decode(await gatt(() => buildChar.readValue()));
+    renderFw();
     await readAll();
+    renderPeak(await gatt(() => peakChar.readValue()));
+    peakChar.addEventListener("characteristicvaluechanged", onPeak);
+    await gatt(() => peakChar.startNotifications());
     liveChar.addEventListener("characteristicvaluechanged", onLive);
     await gatt(() => liveChar.startNotifications());
     setStatus(device.name || "Connected", true);
@@ -487,7 +728,9 @@ async function connect() {
 }
 
 function onDisconnected() {
-  chars = {}; liveChar = null;
+  chars = {}; liveChar = null; peakChar = null; peakResetChar = null;
+  updateChar = null; buildChar = null;
+  renderFw();
   setStatus("Disconnected", false);
   $("connect").textContent = "Reconnect";
   $("connect-help").textContent = "Lights off or out of range? Turn them on and reconnect.";
@@ -500,6 +743,7 @@ $("connect").addEventListener("click", () => {
 
 buildSettings();
 renderSettings();
+loadPublishedFw();
 
 /* #demo: simulated data for previewing the layout without a device. */
 if (location.hash === "#demo") {
@@ -509,6 +753,10 @@ if (location.hash === "#demo") {
   let f = 9.8, k = 0;
   const demoDevice = { gatt: { connected: true } };
   device = demoDevice;
+  const demoPeak = new DataView(new ArrayBuffer(20));
+  [[0, 1373], [2, 812], [12, 23], [14, 6], [16, 0], [18, 754]].forEach(([o, v]) => demoPeak.setUint16(o, v, true));
+  renderPeak(demoPeak);
+  runningBuild = "Dec 12 2026 09:04:50"; renderFw();
   setInterval(() => {
     k++;
     const burst = (k % 80) > 60 ? 18 * Math.sin(((k % 80) - 60) / 20 * Math.PI) : 0;
@@ -519,8 +767,8 @@ if (location.hash === "#demo") {
 }
 if (!navigator.bluetooth) {
   $("connect").disabled = true;
-  showError("This browser doesn't support Web Bluetooth. On Android, open this page in Chrome " +
-            "(GrapheneOS's Vanadium may not include it). The page must be served over https.");
+  showError("This browser doesn't support Web Bluetooth. On Android, use Chrome or another " +
+            "Chromium browser (Vanadium on GrapheneOS works). The page must be served over https.");
 }
 </script>
 </body>
