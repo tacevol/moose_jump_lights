@@ -153,7 +153,7 @@ int light_settings_load(void)
 #define UUID_LIVE_ACCEL BT_UUID_DECLARE_128(MOOSE_UUID(6))
 #define UUID_PEAK       BT_UUID_DECLARE_128(MOOSE_UUID(7))
 #define UUID_PEAK_RESET BT_UUID_DECLARE_128(MOOSE_UUID(8))
-#define UUID_UPDATE     BT_UUID_DECLARE_128(MOOSE_UUID(9))
+/* MOOSE_UUID(9) was "enter AdaDFU update mode"; retired (updates use SMP). */
 #define UUID_BUILD      BT_UUID_DECLARE_128(MOOSE_UUID(10))
 
 /* Presentation formats (Bluetooth Assigned Numbers: formats and units) */
@@ -274,27 +274,6 @@ static ssize_t write_peak_reset(struct bt_conn *conn, const struct bt_gatt_attr 
 	return len;
 }
 
-/* Writing 0xA8 reboots into the bootloader's BLE update mode ("AdaDFU").
- * Delayed so the write response reaches the phone first.
- */
-static void enter_update_mode(struct k_work *work)
-{
-	reboot_to_bootloader(0xA8);
-}
-
-static K_WORK_DELAYABLE_DEFINE(update_work, enter_update_mode);
-
-static ssize_t write_update(struct bt_conn *conn, const struct bt_gatt_attr *attr,
-			    const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
-{
-	if (offset != 0 || len != 1 || *(const uint8_t *)buf != 0xA8) {
-		return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
-	}
-	printk("BLE: entering update mode\n");
-	k_work_schedule(&update_work, K_MSEC(300));
-	return len;
-}
-
 static ssize_t read_build(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 			  void *buf, uint16_t len, uint16_t offset)
 {
@@ -329,9 +308,6 @@ BT_GATT_SERVICE_DEFINE(moose_svc,
 	BT_GATT_CHARACTERISTIC(UUID_PEAK_RESET, BT_GATT_CHRC_WRITE,
 			       BT_GATT_PERM_WRITE, NULL, write_peak_reset, NULL),
 	BT_GATT_CUD("Reset peak stats (write any byte)", BT_GATT_PERM_READ),
-	BT_GATT_CHARACTERISTIC(UUID_UPDATE, BT_GATT_CHRC_WRITE,
-			       BT_GATT_PERM_WRITE, NULL, write_update, NULL),
-	BT_GATT_CUD("Enter BLE update mode (write 0xA8)", BT_GATT_PERM_READ),
 	BT_GATT_CHARACTERISTIC(UUID_BUILD, BT_GATT_CHRC_READ,
 			       BT_GATT_PERM_READ, read_build, NULL, NULL),
 	BT_GATT_CUD("Firmware build", BT_GATT_PERM_READ),

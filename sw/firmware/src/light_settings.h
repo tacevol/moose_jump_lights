@@ -36,5 +36,10 @@ void ble_report_peak(void);
  */
 extern const char fw_build_id[];
 
-/* Reboot into the bootloader: 0x57 = UF2 drive, 0xA8 = BLE update mode. */
-void reboot_to_bootloader(uint8_t magic);
+/* Hold the LEDs at one color (main loop stops repainting), or release them. */
+void leds_hold(uint8_t r, uint8_t g, uint8_t b);
+void leds_release(void);
+
+/* BLE firmware updates (dfu.c). */
+void dfu_init(void);
+void dfu_confirm(void);

@@ -1,0 +1,8 @@
+/* MCUboot: same flash layout as the app, and it runs from boot_partition. */
+#include "../boards/flash_layout.dtsi"
+
+/ {
+	chosen {
+		zephyr,code-partition = &boot_partition;
+	};
+};

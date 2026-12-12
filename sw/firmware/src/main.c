@@ -94,6 +94,18 @@ static void leds_off(void)
 	leds_fill(0, 0, 0);
 }
 
+void leds_hold(uint8_t r, uint8_t g, uint8_t b)
+{
+	atomic_set(&leds_frozen, 1);
+	k_msleep(20); /* let an in-progress repaint finish */
+	leds_fill(r, g, b);
+}
+
+void leds_release(void)
+{
+	atomic_set(&leds_frozen, 0);
+}
+
 /* v1 "LED mode 3", parameters from light_settings. Returns the filtered
  * magnitude.
  */
@@ -270,52 +282,21 @@ static void print_banner_on_connect(void)
 	last_dtr = dtr;
 }
 
-/* Serial commands (a whole word + newline, so stray bytes from hosts probing
- * new serial ports, e.g. ModemManager's AT commands, can't trigger them):
+/* Serial command (a whole word + newline, so stray bytes from hosts probing
+ * new serial ports, e.g. ModemManager's AT commands, can't trigger it):
  *   BOOTLOADER  reboot into the UF2 bootloader (the XIAO-SENSE drive)
- *   OTADFU      reboot into the bootloader's BLE update mode
  */
 #define UF2_BOOTLOADER_MAGIC 0x57
-#define OTA_DFU_MAGIC        0xA8 /* Adafruit bootloader DFU_MAGIC_OTA_RESET */
 
-/*
- * After a BLE update the Adafruit bootloader jumps straight into the app
- * without a reset, leaving the chip as its SoftDevice left it, and Zephyr
- * hangs during startup. So before entering BLE update mode, leave a marker in
- * GPREGRET2 (kept across resets, never touched by the bootloader); the first
- * boot that sees it clears it and does one clean reset.
- */
-#define OTA_PENDING_MARKER 0x5A
-
-static int clean_boot_after_ota(void)
+static void reboot_to_uf2(void)
 {
-	if (nrf_power_gpregret_get(NRF_POWER, 1) == OTA_PENDING_MARKER) {
-		nrf_power_gpregret_set(NRF_POWER, 1, 0);
-		NVIC_SystemReset();
-	}
-	return 0;
-}
-
-SYS_INIT(clean_boot_after_ota, EARLY, 0);
-
-void reboot_to_bootloader(uint8_t magic)
-{
-	printk("Rebooting into the bootloader (%s)\n",
-	       magic == OTA_DFU_MAGIC ? "BLE update mode" : "UF2 drive");
+	printk("Rebooting into the UF2 bootloader\n");
 	atomic_set(&leds_frozen, 1);
 	k_msleep(20); /* let an in-progress repaint finish */
-	if (magic == OTA_DFU_MAGIC) {
-		/* The LEDs hold this through the update: dim white = update mode. */
-		leds_fill(24, 24, 24);
-	} else {
-		leds_off();
-	}
+	leds_off();
 	peak_save();
 	k_msleep(100);
-	if (magic == OTA_DFU_MAGIC) {
-		nrf_power_gpregret_set(NRF_POWER, 1, OTA_PENDING_MARKER);
-	}
-	nrf_power_gpregret_set(NRF_POWER, 0, magic);
+	nrf_power_gpregret_set(NRF_POWER, 0, UF2_BOOTLOADER_MAGIC);
 	sys_reboot(SYS_REBOOT_COLD);
 }
 
@@ -329,9 +310,7 @@ static void check_console_command(void)
 		if (c == '\r' || c == '\n') {
 			line[len] = '\0';
 			if (strcmp(line, "BOOTLOADER") == 0) {
-				reboot_to_bootloader(UF2_BOOTLOADER_MAGIC);
-			} else if (strcmp(line, "OTADFU") == 0) {
-				reboot_to_bootloader(OTA_DFU_MAGIC);
+				reboot_to_uf2();
 			}
 			len = 0;
 		} else if (len < sizeof(line) - 1) {
@@ -431,6 +410,7 @@ int main(void)
 	 * feedback; the IMU and BLE start after that.
 	 */
 	light_settings_load();
+	dfu_init();
 	leds_update(SENSOR_G / 1000000.0f);
 	leds_on_ms = k_uptime_get();
 
@@ -443,6 +423,11 @@ int main(void)
 			NULL, NULL, NULL, SAMPLER_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&sampler_thread, "imu_sampler");
 	ble_start();
+
+	/* Got this far: keep this build (after a BLE update it runs as a test
+	 * until confirmed; see dfu.c).
+	 */
+	dfu_confirm();
 
 	/* The press that woke us (or a press held through boot) must be
 	 * released before a long press can power off again.

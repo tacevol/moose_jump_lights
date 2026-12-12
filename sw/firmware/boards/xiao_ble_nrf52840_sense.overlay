@@ -72,3 +72,12 @@
 &lsm6ds3tr_c {
 	zephyr,deferred-init;
 };
+
+/* MCUboot flash layout; the app runs from slot 0. */
+#include "flash_layout.dtsi"
+
+/ {
+	chosen {
+		zephyr,code-partition = &slot0_partition;
+	};
+};

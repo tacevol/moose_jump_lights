@@ -1,0 +1,43 @@
+/*
+ * Flash layout with MCUboot, shared by the app and MCUboot builds.
+ *
+ * The XIAO keeps its Adafruit UF2 bootloader (USB recovery, always works);
+ * it starts MCUboot where the app used to start, and MCUboot starts the app.
+ *
+ *   0x00000  MBR + SoftDevice s140 v7 (unused by us)     156 KB
+ *   0x27000  MCUboot                                       48 KB
+ *   0x33000  slot 0: running app                          372 KB
+ *   0x90000  slot 1: incoming update                      368 KB
+ *   0xec000  storage: settings + peak stats (unchanged)    32 KB
+ *   0xf4000  Adafruit UF2 bootloader                       48 KB
+ *
+ * Swap using move: slot 0 is one 4 KB sector larger than slot 1.
+ */
+
+/delete-node/ &code_partition;
+/delete-node/ &boot_partition;
+
+&flash0 {
+	partitions {
+		boot_partition: partition@27000 {
+			label = "mcuboot";
+			reg = <0x00027000 0x0000c000>;
+		};
+
+		slot0_partition: partition@33000 {
+			label = "image-0";
+			reg = <0x00033000 0x0005d000>;
+		};
+
+		slot1_partition: partition@90000 {
+			label = "image-1";
+			reg = <0x00090000 0x0005c000>;
+		};
+
+		uf2_partition: partition@f4000 {
+			label = "UF2";
+			read-only;
+			reg = <0x000f4000 0x0000c000>;
+		};
+	};
+};

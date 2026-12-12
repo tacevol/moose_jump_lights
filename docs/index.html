@@ -145,6 +145,7 @@
 <main>
   <div class="banner" id="banner" hidden>
     <div id="banner-text"></div>
+    <div class="progress" id="banner-progress" hidden><div id="banner-bar"></div></div>
   </div>
   <header>
     <h1>Moose Lights tuner</h1>
@@ -213,13 +214,7 @@
       <tr><td>On the device</td><td id="fw-running">–</td></tr>
       <tr><td>Published</td><td id="fw-available">–</td></tr>
     </table>
-    <ol class="steps" id="fw-steps">
-      <li>Tap <b>Update firmware</b> below. The lights turn dim white (update mode).</li>
-      <li><a class="button-link" id="fw-download" href="fw/moose_lights_update.zip" download="moose_lights_update.zip">Download update file</a></li>
-      <li>Open <b>nRF Connect</b> → Scanner → <b>AdaDFU</b> → <b>Connect</b>.</li>
-      <li>Tap <b>DFU</b> (top right) → <b>Distribution packet (ZIP)</b> → pick <b>moose_lights_update.zip</b> from Downloads.</li>
-      <li>When it finishes, the lights restart in their normal colors. Come back here and tap <b>Connect</b>.</li>
-    </ol>
+    <p class="chart-note" id="fw-help"></p>
     <p class="chart-note" id="fw-status"></p>
     <div class="actions"><button class="secondary" id="fw-update" disabled>Update firmware</button></div>
   </section>
@@ -270,7 +265,7 @@ function responseMs(pct) {
 
 const $ = id => document.getElementById(id);
 let device = null, chars = {}, liveChar = null, peakChar = null, peakResetChar = null;
-let updateChar = null, buildChar = null, runningBuild = null, publishedFw = null, lastPeak = null;
+let buildChar = null, runningBuild = null, publishedFw = null, lastPeak = null;
 const values = Object.fromEntries(SETTINGS.map(s => [s.key, s.def]));
 
 /* ---------- GATT: one operation at a time ---------- */
@@ -453,14 +448,18 @@ $("copy-results").addEventListener("click", async () => {
   }
 });
 
-/* ---------- Firmware update ----------
- * The page reboots the lights into the Adafruit bootloader's BLE update mode
- * ("AdaDFU") and links the update package; nRF Connect does the transfer.
- * (Chrome's Web Bluetooth blocklists the legacy Nordic DFU service
- * 00001530-1212-efde-1523-785feabcd123, so a page can't send it.)
+/* ---------- Firmware update (MCUmgr SMP over BLE, MCUboot) ----------
+ * The new build is uploaded into the lights' second slot while they keep
+ * running; MCUboot only installs a complete image with a valid signature, so
+ * a failed or cancelled upload changes nothing. Then the page marks it for a
+ * test boot and resets the lights: MCUboot swaps it in (LEDs dim white,
+ * ~20 s) and the new build confirms itself once it starts. A build that never
+ * starts is swapped back out on the next reset.
  */
-const FW_ZIP = "fw/moose_lights_update.zip";
-let dfuStage = "idle"; // idle | waiting
+const FW_BIN = "fw/moose_lights.bin";
+const SMP_SVC = "8d53dc1d-1db7-4cd3-868b-8a527460aa84";
+const SMP_CHR = "da2e7828-fbce-4e01-ae9e-261174997c48";
+let smpChar = null, updating = false;
 
 async function loadPublishedFw() {
   try {
@@ -473,8 +472,10 @@ async function loadPublishedFw() {
 function renderFw() {
   $("fw-running").textContent = runningBuild ?? (device && device.gatt.connected ? "…" : "connect to see");
   $("fw-available").textContent = publishedFw ? publishedFw.build : "none found";
-  $("fw-download").href = publishedFw ? `${FW_ZIP}?b=${encodeURIComponent(publishedFw.build)}` : FW_ZIP;
-  $("fw-update").disabled = !(updateChar && publishedFw && device && device.gatt.connected);
+  $("fw-update").disabled = updating || !(smpChar && publishedFw && device && device.gatt.connected);
+  $("fw-help").textContent = device && device.gatt.connected && !smpChar && !updating
+    ? "This build can't be updated from the page. Flash it once over USB (build.sh flash)."
+    : "Updates over Bluetooth in about a minute. The lights keep working until the new build is fully received and checked.";
 }
 
 function fwStatus(msg, kind = "info") {
@@ -484,19 +485,188 @@ function fwStatus(msg, kind = "info") {
   b.className = `banner${kind === "info" ? "" : " " + kind}`;
   $("banner-text").textContent = msg;
 }
+function fwProgress(frac) {
+  $("banner-progress").hidden = frac === null;
+  if (frac !== null) $("banner-bar").style.width = `${(frac * 100).toFixed(1)}%`;
+}
 
-$("fw-update").addEventListener("click", async () => {
-  const same = runningBuild && publishedFw && runningBuild === publishedFw.build;
-  if (!confirm(`${same ? "The device already runs this build. Reinstall it?" : "Install the published build?"}\n\n` +
-               `Published: ${publishedFw.build}\n\nThis restarts the lights into update mode (dim white). ` +
-               `Then download the update file and send it with nRF Connect.`)) return;
+/* Minimal CBOR (RFC 8949): what SMP needs. */
+function cborEncode(v) {
+  const out = [];
+  const head = (major, n) => {
+    if (n < 24) out.push((major << 5) | n);
+    else if (n < 0x100) out.push((major << 5) | 24, n);
+    else if (n < 0x10000) out.push((major << 5) | 25, n >> 8, n & 0xff);
+    else out.push((major << 5) | 26, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff);
+  };
+  const enc = x => {
+    if (x === false) out.push(0xf4);
+    else if (x === true) out.push(0xf5);
+    else if (typeof x === "number") { if (x >= 0) head(0, x); else head(1, -1 - x); }
+    else if (typeof x === "string") { const b = new TextEncoder().encode(x); head(3, b.length); out.push(...b); }
+    else if (x instanceof Uint8Array) { head(2, x.length); for (const b of x) out.push(b); }
+    else { const k = Object.keys(x); head(5, k.length); for (const key of k) { enc(key); enc(x[key]); } }
+  };
+  enc(v);
+  return Uint8Array.from(out);
+}
+function cborDecode(bytes) {
+  let i = 0;
+  const num = info => {
+    if (info < 24) return info;
+    const n = { 24: 1, 25: 2, 26: 4, 27: 8 }[info];
+    let v = 0;
+    for (let k = 0; k < n; k++) v = v * 256 + bytes[i++];
+    return v;
+  };
+  const dec = () => {
+    const ib = bytes[i++], major = ib >> 5, info = ib & 31;
+    if (major === 7) return { 20: false, 21: true, 22: null }[info] ?? null;
+    if (info === 31) { // indefinite map/array
+      const r = major === 5 ? {} : [];
+      while (bytes[i] !== 0xff) { if (major === 5) { const k = dec(); r[k] = dec(); } else r.push(dec()); }
+      i++; return r;
+    }
+    const n = num(info);
+    if (major === 0) return n;
+    if (major === 1) return -1 - n;
+    if (major === 2) { const b = bytes.slice(i, i + n); i += n; return b; }
+    if (major === 3) { const t = new TextDecoder().decode(bytes.slice(i, i + n)); i += n; return t; }
+    if (major === 4) { const r = []; for (let k = 0; k < n; k++) r.push(dec()); return r; }
+    if (major === 5) { const r = {}; for (let k = 0; k < n; k++) { const key = dec(); r[key] = dec(); } return r; }
+    return null;
+  };
+  return dec();
+}
+
+/* SMP: 8-byte header + CBOR body; one request in flight. Requests longer
+ * than one BLE write are split (the lights reassemble them).
+ */
+const smp = { seq: 0, rx: new Uint8Array(0), waiter: null, frag: 20 };
+function onSmpNotify(e) {
+  const d = new Uint8Array(e.target.value.buffer);
+  const merged = new Uint8Array(smp.rx.length + d.length);
+  merged.set(smp.rx); merged.set(d, smp.rx.length);
+  smp.rx = merged;
+  if (smp.rx.length < 8) return;
+  const len = (smp.rx[2] << 8) | smp.rx[3];
+  if (smp.rx.length < 8 + len) return;
+  const body = smp.rx.slice(8, 8 + len);
+  smp.rx = smp.rx.slice(8 + len);
+  if (smp.waiter) { const w = smp.waiter; smp.waiter = null; w.resolve(cborDecode(body)); }
+}
+async function smpRequest(op, group, id, body, timeoutMs = 8000) {
+  const payload = cborEncode(body);
+  smp.seq = (smp.seq + 1) & 0xff;
+  const pkt = new Uint8Array(8 + payload.length);
+  pkt.set([op | 0x08, 0, payload.length >> 8, payload.length & 0xff, group >> 8, group & 0xff, smp.seq, id]);
+  pkt.set(payload, 8);
+  smp.rx = new Uint8Array(0);
+  const reply = new Promise((resolve, reject) => {
+    smp.waiter = { resolve };
+    setTimeout(() => { if (smp.waiter && smp.waiter.resolve === resolve) { smp.waiter = null; reject(new Error("no reply from the lights")); } }, timeoutMs);
+  });
+  for (let o = 0; o < pkt.length; o += smp.frag) {
+    await smpChar.writeValueWithoutResponse(pkt.slice(o, o + smp.frag));
+  }
+  return reply;
+}
+const SMP_READ = 0, SMP_WRITE = 2, GRP_OS = 0, GRP_IMG = 1;
+
+/* Bigger BLE writes are ~10x faster; find out if the link allows them. */
+async function pickFragmentSize() {
+  smp.frag = 20;
   try {
-    await gatt(() => updateChar.writeValueWithResponse(Uint8Array.of(0xA8)));
-  } catch { /* the device may reboot before answering */ }
-  dfuStage = "waiting";
-  $("fw-steps").hidden = false;
-  fwStatus("Lights are in update mode (dim white). Follow the steps in the Firmware card.");
-  $("fw-card").scrollIntoView({ behavior: "smooth", block: "start" });
+    smp.frag = 240;
+    const r = await smpRequest(SMP_WRITE, GRP_OS, 0, { d: "x".repeat(200) }, 3000);
+    if (r && r.r) return;
+  } catch { /* too big for this link */ }
+  smp.frag = 20;
+  await new Promise(r => setTimeout(r, 300));
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fmtTime = s => s >= 60 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`;
+
+async function runUpdate() {
+  updating = true; renderFw();
+  const target = publishedFw.build;
+  try {
+    fwStatus("Downloading the update…"); fwProgress(0);
+    const r = await fetch(`${FW_BIN}?b=${encodeURIComponent(target)}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(`download failed (${r.status})`);
+    const img = new Uint8Array(await r.arrayBuffer());
+    const sha = new Uint8Array(await crypto.subtle.digest("SHA-256", img));
+
+    fwStatus("Sending the update to the lights…");
+    await gatt(() => smpChar.startNotifications());
+    await pickFragmentSize();
+    let bufSize = 1024;
+    try { bufSize = (await smpRequest(SMP_READ, GRP_OS, 6, {})).buf_size || bufSize; } catch {}
+    const pktMax = Math.min(bufSize, 1024);
+
+    const t0 = performance.now();
+    let off = 0;
+    while (off < img.length) {
+      const body = off === 0 ? { image: 0, len: img.length, off, sha, data: new Uint8Array(0) }
+                             : { off, data: new Uint8Array(0) };
+      const n = Math.min(img.length - off, pktMax - cborEncode(body).length - 8 - 4);
+      body.data = img.subarray(off, off + n);
+      let rsp;
+      for (let attempt = 0; ; attempt++) {
+        try { rsp = await smpRequest(SMP_WRITE, GRP_IMG, 1, body); break; }
+        catch (e) { if (attempt >= 2 || !device.gatt.connected) throw e; await sleep(500); }
+      }
+      if ((rsp.rc ?? 0) !== 0 || typeof rsp.off !== "number") throw new Error(`the lights refused the update (rc ${rsp.rc})`);
+      off = rsp.off;
+      const frac = off / img.length, el = (performance.now() - t0) / 1000;
+      fwProgress(frac);
+      fwStatus(`Sending the update… ${Math.floor(frac * 100)}%` +
+               (frac > 0.03 && frac < 1 ? `, about ${fmtTime(el / frac - el)} left` : ""));
+    }
+
+    fwStatus("Checking the update…"); fwProgress(null);
+    const state = await smpRequest(SMP_READ, GRP_IMG, 0, {});
+    const slot1 = (state.images || []).find(i => i.slot === 1);
+    if (!slot1 || !slot1.hash) throw new Error("the lights didn't keep the update (signature check failed?)");
+    await smpRequest(SMP_WRITE, GRP_IMG, 0, { hash: slot1.hash, confirm: false });
+
+    fwStatus("Installing: the lights hold dim white for about 20 s, then restart. Keep the phone close.");
+    try { await smpRequest(SMP_WRITE, GRP_OS, 5, {}, 3000); } catch { /* resets before replying */ }
+    await waitForReconnect(target);
+  } catch (err) {
+    fwProgress(null);
+    fwStatus(`Update failed: ${err.message}. The lights still run the previous build; you can try again.`, "error");
+  } finally {
+    updating = false; renderFw();
+  }
+}
+
+async function waitForReconnect(target) {
+  const t0 = performance.now();
+  await sleep(8000);
+  while (performance.now() - t0 < 90000) {
+    fwStatus(`Installing… reconnecting (${Math.round((performance.now() - t0) / 1000)} s)`);
+    try {
+      if (!device.gatt.connected) await connect(true);
+      if (device.gatt.connected && runningBuild) break;
+    } catch { /* not back yet */ }
+    await sleep(3000);
+  }
+  if (!device.gatt.connected) {
+    fwStatus("The lights haven't reconnected yet. Wait a moment, then tap Reconnect to check the build.", "error");
+  } else if (runningBuild === target) {
+    fwStatus(`Updated to ${target}.`, "done");
+  } else {
+    fwStatus(`The lights restarted on ${runningBuild}, not the new build (it may have been rolled back).`, "error");
+  }
+}
+
+$("fw-update").addEventListener("click", () => {
+  const same = runningBuild === publishedFw.build;
+  if (!confirm(`${same ? "The lights already run this build. Reinstall it?" : "Install the published build?"}\n\n` +
+               `Published: ${publishedFw.build}\n\nTakes about a minute. Keep the phone close to the lights.`)) return;
+  runUpdate();
 });
 
 /* ---------- LED color preview (same math as the firmware) ---------- */
@@ -632,14 +802,14 @@ function setStatus(text, connected) {
 }
 function showError(msg) { $("error").textContent = msg; }
 
-async function connect() {
-  showError("");
+async function connect(quiet = false) {
+  if (!quiet) showError("");
   $("connect").disabled = true;
   try {
     if (!device) {
       device = await navigator.bluetooth.requestDevice({
         filters: [{ services: [SERVICE] }, { name: "Moose Lights" }],
-        optionalServices: [SERVICE],
+        optionalServices: [SERVICE, SMP_SVC],
       });
       device.addEventListener("gattserverdisconnected", onDisconnected);
     }
@@ -650,7 +820,10 @@ async function connect() {
     liveChar = await svc.getCharacteristic(LIVE);
     peakChar = await svc.getCharacteristic(PEAK);
     peakResetChar = await svc.getCharacteristic(PEAK_RESET);
-    updateChar = await svc.getCharacteristic(uuid(9));
+    try {
+      smpChar = await (await server.getPrimaryService(SMP_SVC)).getCharacteristic(SMP_CHR);
+      smpChar.addEventListener("characteristicvaluechanged", onSmpNotify);
+    } catch { smpChar = null; } // older build without BLE updates
     buildChar = await svc.getCharacteristic(uuid(10));
     runningBuild = new TextDecoder().decode(await gatt(() => buildChar.readValue()));
     renderFw();
@@ -661,12 +834,12 @@ async function connect() {
     liveChar.addEventListener("characteristicvaluechanged", onLive);
     await gatt(() => liveChar.startNotifications());
     setStatus(device.name || "Connected", true);
-    dfuStage = "idle"; fwStatus("");
+    if (!updating) fwStatus("");
     $("connect").textContent = "Disconnect";
     $("connect-help").textContent = "Connected. Changes save automatically.";
   } catch (err) {
     setStatus("Not connected", false);
-    if (err.name !== "NotFoundError") showError(err.message); // NotFoundError = chooser cancelled
+    if (!quiet && err.name !== "NotFoundError") showError(err.message); // NotFoundError = chooser cancelled
     $("connect").textContent = device ? "Reconnect" : "Connect";
   } finally {
     $("connect").disabled = false;
@@ -675,7 +848,7 @@ async function connect() {
 
 function onDisconnected() {
   chars = {}; liveChar = null; peakChar = null; peakResetChar = null;
-  updateChar = null; buildChar = null;
+  smpChar = null; buildChar = null; runningBuild = null;
   renderFw();
   setStatus("Disconnected", false);
   $("connect").textContent = "Reconnect";
