@@ -373,7 +373,14 @@ static void trace_tx(void *p1, void *p2, void *p3)
 		uint32_t slot = trace_req_slot;
 		uint32_t left = trace_req_count;
 		atomic_val_t gen = atomic_get(&trace_req_gen);
-		struct bt_conn *conn = trace_req_conn ? bt_conn_ref(trace_req_conn) : NULL;
+		/* Take over the request's connection reference; it is released
+		 * below. (A reference held past the disconnect keeps the
+		 * connection object from being recycled, and advertising only
+		 * restarts once it is.)
+		 */
+		struct bt_conn *conn = trace_req_conn;
+
+		trace_req_conn = NULL;
 
 		k_spin_unlock(&trace_req_lock, key);
 		if (!conn) {
@@ -510,6 +517,17 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	live_accel_subscribed = false;
 	peak_subscribed = false;
 	trace_subscribed = false;
+
+	/* Drop a download request that hasn't started yet (it holds a reference). */
+	k_spinlock_key_t key = k_spin_lock(&trace_req_lock);
+	struct bt_conn *pending = trace_req_conn;
+
+	trace_req_conn = NULL;
+	atomic_inc(&trace_req_gen);
+	k_spin_unlock(&trace_req_lock, key);
+	if (pending) {
+		bt_conn_unref(pending);
+	}
 }
 
 /* The connection object is free again: advertise for the next one. */
