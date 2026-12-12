@@ -40,7 +40,7 @@ tap the up-arrow, pick UINT8 or UINT16, enter a decimal number).
 The lights keep the last ~4 minutes of acceleration in RAM (`src/trace.c`; 100 Hz, each record the
 strongest 1 kHz sample of its 10 ms, so spikes keep their height; lost at power-off). The tuner
 page's flag buttons (Catch / Miss / Other) store the phone time; on connect the page downloads the
-15 s before each flag and saves it as a v1-format CSV plus a summary in Copy results.
+30 s before each flag and saves it as a v1-format CSV plus a summary in Copy results.
 
 Writes apply immediately and are saved to flash (they survive power-off and reflashing).
 Out-of-range values are rejected. There is no pairing yet, so anyone nearby with a BLE app can

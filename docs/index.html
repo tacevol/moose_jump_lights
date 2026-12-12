@@ -184,7 +184,7 @@
       <button data-flag="other">Other</button>
     </div>
     <input class="note-input" id="flag-note" type="text" placeholder="Note for the next flag (optional), e.g. shake" autocomplete="off">
-    <p class="chart-note" id="events-help">Tap right after it happens. The lights record the last 4 minutes: connect within about 3½ min of the first flag to download the 15 s before each one. Don't turn the lights off before that.</p>
+    <p class="chart-note" id="events-help">Tap right after it happens. The lights record the last 4 minutes: connect within about 3 min of the first flag to download the 30 s before each one. Don't turn the lights off before that.</p>
     <ul class="events" id="events"></ul>
     <div class="events-actions" id="events-actions" hidden>
       <button class="secondary" id="events-save">Save CSVs</button>
@@ -453,8 +453,8 @@ $("peak-reset").addEventListener("click", async () => {
  * ax,ay,az,event,note; last row = the flag) plus a short summary.
  */
 const TRACE_INFO = uuid(11), TRACE_DATA = uuid(12);
-const SLOT_MS = 10, PRE_S = 15, CLIP_RAW = Math.round(15.8 * G * 100);
-const WINDOW_S = 245 - PRE_S - 5; // connect within this long of a flag for the full 15 s
+const SLOT_MS = 10, PRE_S = 30, CLIP_RAW = Math.round(15.8 * G * 100);
+const WINDOW_S = 245 - PRE_S - 5; // connect within this long of a flag for the full window
 let traceInfoChar = null, traceDataChar = null, syncing = false;
 let events = [];
 try { events = JSON.parse(localStorage.getItem("moose_events") || "[]"); } catch { events = []; }
