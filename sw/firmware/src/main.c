@@ -76,10 +76,22 @@ static struct led_rgb hue_to_rgb(float hue, uint8_t value)
 	};
 }
 
+/* Set before rebooting or powering off so the main loop stops repainting:
+ * WS2812s keep showing their last color for as long as they have power.
+ */
+static atomic_t leds_frozen;
+
+static void leds_fill(uint8_t r, uint8_t g, uint8_t b)
+{
+	for (int i = 0; i < NUM_LEDS; i++) {
+		pixels[i] = (struct led_rgb){ .r = r, .g = g, .b = b };
+	}
+	led_strip_update_rgb(strip, pixels, NUM_LEDS);
+}
+
 static void leds_off(void)
 {
-	memset(pixels, 0, sizeof(pixels));
-	led_strip_update_rgb(strip, pixels, NUM_LEDS);
+	leds_fill(0, 0, 0);
 }
 
 /* v1 "LED mode 3", parameters from light_settings. Returns the filtered
@@ -105,6 +117,9 @@ static float leds_update(float accel_mag)
 
 	float hue = 240.0f - 240.0f * t;
 
+	if (atomic_get(&leds_frozen)) {
+		return filtered;
+	}
 	pixels[0] = hue_to_rgb(hue, cfg.brightness);
 	pixels[1] = hue_to_rgb(hue + cfg.hue_offset, cfg.brightness);
 	led_strip_update_rgb(strip, pixels, NUM_LEDS);
@@ -287,7 +302,14 @@ void reboot_to_bootloader(uint8_t magic)
 {
 	printk("Rebooting into the bootloader (%s)\n",
 	       magic == OTA_DFU_MAGIC ? "BLE update mode" : "UF2 drive");
-	leds_off();
+	atomic_set(&leds_frozen, 1);
+	k_msleep(20); /* let an in-progress repaint finish */
+	if (magic == OTA_DFU_MAGIC) {
+		/* The LEDs hold this through the update: dim white = update mode. */
+		leds_fill(24, 24, 24);
+	} else {
+		leds_off();
+	}
 	peak_save();
 	k_msleep(100);
 	if (magic == OTA_DFU_MAGIC) {
@@ -348,6 +370,8 @@ static FUNC_NORETURN void system_off_fast_wake(void)
 static void power_off(void)
 {
 	printk("Powering off (press S1 to wake)\n");
+	atomic_set(&leds_frozen, 1);
+	k_msleep(20);
 	leds_off();
 	peak_save();
 
