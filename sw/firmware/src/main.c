@@ -1,0 +1,342 @@
+/*
+ * Moose jump lights, v2 firmware (Zephyr / nRF Connect SDK).
+ *
+ * - Reads the onboard 6-axis IMU at ~100 Hz.
+ * - Drives two WS2812B LEDs with v1's "LED mode 3": low-pass filtered
+ *   acceleration magnitude mapped to hue (blue at rest -> red at high
+ *   effort), LED2 shown 180 degrees from LED1 (complementary).
+ * - Soft power: hold S1 for 1 s to enter System OFF; press S1 to wake.
+ *   LEDs come on immediately at boot, so a wake press gets instant feedback.
+ */
+
+#include <math.h>
+#include <string.h>
+
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/led_strip.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/drivers/uart.h>
+#include <zephyr/sys/poweroff.h>
+#include <zephyr/sys/reboot.h>
+#include <hal/nrf_power.h>
+#include <helpers/nrfx_ram_ctrl.h>
+#include <zephyr/sys/printk.h>
+
+#define SAMPLE_PERIOD_MS 10   /* ~100 Hz, same as v1 */
+#define LONG_PRESS_MS    1000 /* hold S1 this long to power off */
+#define PRINT_EVERY      50   /* print a reading every N samples (0.5 s) */
+
+/* LED mode 3 parameters, copied from v1 */
+#define LPF_ALPHA     0.1f  /* 0..1, lower = smoother */
+#define MAG_MIN       5.0f  /* m/s^2, maps to blue (240 deg) */
+#define MAG_MAX       20.0f /* m/s^2, maps to red (0 deg) */
+#define BRIGHTNESS    255   /* 0..255; lower it for bench work */
+#define LED2_HUE_OFFS 180.0f
+
+#define STRIP_NODE DT_ALIAS(led_strip)
+#define NUM_LEDS   DT_PROP(STRIP_NODE, chain_length)
+
+static const struct device *const strip = DEVICE_DT_GET(STRIP_NODE);
+static const struct device *const imu = DEVICE_DT_GET_ONE(st_lsm6dsl);
+static const struct gpio_dt_spec button = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
+static const struct device *const console = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
+
+static struct led_rgb pixels[NUM_LEDS];
+
+/* Full-saturation HSV -> RGB. hue in degrees, value 0..255. */
+static struct led_rgb hue_to_rgb(float hue, uint8_t value)
+{
+	hue = fmodf(hue, 360.0f);
+	if (hue < 0.0f) {
+		hue += 360.0f;
+	}
+
+	float x = 1.0f - fabsf(fmodf(hue / 60.0f, 2.0f) - 1.0f);
+	float r = 0.0f, g = 0.0f, b = 0.0f;
+
+	switch ((int)(hue / 60.0f)) {
+	case 0: r = 1.0f; g = x; break;
+	case 1: r = x; g = 1.0f; break;
+	case 2: g = 1.0f; b = x; break;
+	case 3: g = x; b = 1.0f; break;
+	case 4: r = x; b = 1.0f; break;
+	default: r = 1.0f; b = x; break;
+	}
+
+	return (struct led_rgb){
+		.r = (uint8_t)(r * value),
+		.g = (uint8_t)(g * value),
+		.b = (uint8_t)(b * value),
+	};
+}
+
+static void leds_off(void)
+{
+	memset(pixels, 0, sizeof(pixels));
+	led_strip_update_rgb(strip, pixels, NUM_LEDS);
+}
+
+static void leds_update(float accel_mag)
+{
+	static float filtered = 9.81f;
+
+	filtered = LPF_ALPHA * accel_mag + (1.0f - LPF_ALPHA) * filtered;
+
+	float t = (filtered - MAG_MIN) / (MAG_MAX - MAG_MIN);
+
+	t = CLAMP(t, 0.0f, 1.0f);
+
+	float hue = 240.0f - 240.0f * t;
+
+	pixels[0] = hue_to_rgb(hue, BRIGHTNESS);
+	pixels[1] = hue_to_rgb(hue + LED2_HUE_OFFS, BRIGHTNESS);
+	led_strip_update_rgb(strip, pixels, NUM_LEDS);
+}
+
+#define IMU_BOOT_MS 50 /* LSM6DS3TR-C turn-on time is up to 35 ms */
+
+static int imu_setup(void)
+{
+	/* Driver init is deferred (see the board overlay) until the IMU has
+	 * had time to boot after its power switch turned on.
+	 */
+	k_msleep(IMU_BOOT_MS);
+
+	int err = device_init(imu);
+
+	if (err && err != -EALREADY) {
+		printk("IMU init failed: %d\n", err);
+		return err;
+	}
+
+	struct sensor_value odr = { .val1 = 104 };
+	struct sensor_value fs;
+
+	sensor_g_to_ms2(16, &fs);
+
+	if (sensor_attr_set(imu, SENSOR_CHAN_ACCEL_XYZ,
+			    SENSOR_ATTR_SAMPLING_FREQUENCY, &odr) < 0) {
+		printk("IMU: could not set ODR\n");
+	}
+	if (sensor_attr_set(imu, SENSOR_CHAN_ACCEL_XYZ,
+			    SENSOR_ATTR_FULL_SCALE, &fs) < 0) {
+		printk("IMU: could not set full scale\n");
+	}
+	return 0;
+}
+
+static int imu_read(float *ax, float *ay, float *az)
+{
+	struct sensor_value a[3];
+	int err = sensor_sample_fetch_chan(imu, SENSOR_CHAN_ACCEL_XYZ);
+
+	if (err == 0) {
+		err = sensor_channel_get(imu, SENSOR_CHAN_ACCEL_XYZ, a);
+	}
+	if (err) {
+		return err;
+	}
+
+	*ax = sensor_value_to_float(&a[0]);
+	*ay = sensor_value_to_float(&a[1]);
+	*az = sensor_value_to_float(&a[2]);
+	return 0;
+}
+
+static void wait_for_release(void)
+{
+	while (gpio_pin_get_dt(&button) > 0) {
+		k_msleep(10);
+	}
+	k_msleep(50); /* debounce */
+}
+
+static int64_t leds_on_ms; /* uptime when the LEDs first lit, for the banner */
+
+/* Boot never waits for a terminal (that would delay the LEDs on battery).
+ * Instead, print the status banner whenever a terminal opens the port (DTR).
+ */
+static void print_banner_on_connect(void)
+{
+	static uint32_t last_dtr;
+	uint32_t dtr = 0;
+
+	uart_line_ctrl_get(console, UART_LINE_CTRL_DTR, &dtr);
+	if (dtr && !last_dtr) {
+		printk("\n=== Moose lights ===\n"
+		       "LEDs on %lld ms after boot. Hold S1 %d ms to power off; "
+		       "send BOOTLOADER for the bootloader.\n",
+		       leds_on_ms, LONG_PRESS_MS);
+	}
+	last_dtr = dtr;
+}
+
+/* Send "BOOTLOADER" + newline over the serial console to reboot into the UF2
+ * bootloader (the XIAO-SENSE drive), so flashing doesn't need a reset
+ * double-tap. A whole word, not one character: hosts probe new serial ports
+ * (e.g. ModemManager's AT commands), and a stray byte must not trigger it.
+ */
+#define UF2_BOOTLOADER_MAGIC 0x57
+#define BOOTLOADER_CMD       "BOOTLOADER"
+
+static void check_console_command(void)
+{
+	static size_t matched;
+	unsigned char c;
+
+	while (uart_poll_in(console, &c) == 0) {
+		if (matched == sizeof(BOOTLOADER_CMD) - 1) {
+			if (c == '\r' || c == '\n') {
+				printk("Rebooting into UF2 bootloader\n");
+				leds_off();
+				k_msleep(100);
+				nrf_power_gpregret_set(NRF_POWER, 0, UF2_BOOTLOADER_MAGIC);
+				sys_reboot(SYS_REBOOT_COLD);
+			}
+			matched = 0;
+		} else if (c == BOOTLOADER_CMD[matched]) {
+			matched++;
+		} else {
+			matched = (c == BOOTLOADER_CMD[0]) ? 1 : 0;
+		}
+	}
+}
+
+#if defined(CONFIG_BOARD_XIAO_BLE)
+/*
+ * The XIAO's Adafruit UF2 bootloader (0.6.1) waits 500 ms on every boot,
+ * including a wake from System OFF, to detect a reset double-tap. It skips the
+ * wait when this magic is in RAM (src/main.c, DFU_DBL_RESET_APP), so leave it
+ * there and retain that RAM section through System OFF (~30 nA).
+ *
+ * Zephyr's sys_poweroff() turns off all RAM retention first, so enter System
+ * OFF directly. Double-tap still works: the bootloader clears the magic.
+ */
+#define UF2_DBL_RESET_MEM ((volatile uint32_t *)0x20007F7C)
+#define UF2_DBL_RESET_APP 0x4ee5677eU
+
+static FUNC_NORETURN void system_off_fast_wake(void)
+{
+	(void)irq_lock();
+	*UF2_DBL_RESET_MEM = UF2_DBL_RESET_APP;
+	nrfx_ram_ctrl_retention_enable_set((void const *)UF2_DBL_RESET_MEM,
+					   sizeof(uint32_t), true);
+	nrf_power_system_off(NRF_POWER);
+	for (;;) {
+	}
+}
+#endif
+
+static void power_off(void)
+{
+	printk("Powering off (press S1 to wake)\n");
+	leds_off();
+
+	/* SENSE wakes on the level, so arm it only once S1 is released. */
+	wait_for_release();
+	gpio_pin_interrupt_configure_dt(&button, GPIO_INT_LEVEL_ACTIVE);
+
+	/* TODO(v2 board): drive LED data low, then open the LED load switch
+	 * (P0.28), and power down the IMU or set wake-on-motion.
+	 */
+#if defined(CONFIG_BOARD_XIAO_BLE)
+	system_off_fast_wake();
+#else
+	sys_poweroff();
+#endif
+}
+
+/* Debug aid: read the IMU's WHO_AM_I directly, bypassing the driver. */
+static void imu_probe(void)
+{
+	const struct device *bus = DEVICE_DT_GET(DT_BUS(DT_NODELABEL(lsm6ds3tr_c)));
+	uint8_t id = 0;
+	int err = i2c_reg_read_byte(bus, DT_REG_ADDR(DT_NODELABEL(lsm6ds3tr_c)),
+				    0x0F, &id);
+
+	printk("  raw I2C probe: err=%d WHO_AM_I=0x%02x (expect 0x6a)\n", err, id);
+}
+
+/* Boot messages are lost if no terminal is open yet, so repeat fatal ones.
+ * Still listens for BOOTLOADER so a stuck board can be reflashed without a double-tap.
+ */
+static void fatal(const char *msg, bool probe_imu)
+{
+	while (1) {
+		printk("FATAL: %s\n", msg);
+		if (probe_imu) {
+			imu_probe();
+		}
+		for (int i = 0; i < 100; i++) {
+			check_console_command();
+			k_msleep(10);
+		}
+	}
+}
+
+int main(void)
+{
+	if (!device_is_ready(strip)) {
+		fatal("LED strip (SPI) not ready", false);
+	}
+	if (!gpio_is_ready_dt(&button)) {
+		fatal("button GPIO not ready", false);
+	}
+	gpio_pin_configure_dt(&button, GPIO_INPUT);
+
+	/* Light up first, at the resting color, so a wake press gets instant
+	 * feedback; the IMU takes over once it has booted.
+	 */
+	leds_update(SENSOR_G / 1000000.0f);
+	leds_on_ms = k_uptime_get();
+
+	if (imu_setup() < 0) {
+		fatal("IMU not ready", true);
+	}
+
+	/* The press that woke us (or a press held through boot) must be
+	 * released before a long press can power off again.
+	 */
+	bool armed = false;
+	uint32_t held_ms = 0;
+	uint32_t n = 0;
+
+	while (1) {
+		float ax, ay, az;
+
+		int err = imu_read(&ax, &ay, &az);
+
+		if (err) {
+			if (++n % PRINT_EVERY == 0) {
+				printk("IMU read error %d\n", err);
+			}
+		} else {
+			float mag = sqrtf(ax * ax + ay * ay + az * az);
+
+			leds_update(mag);
+			if (++n % PRINT_EVERY == 0) {
+				printk("a = %7.2f %7.2f %7.2f  |a| = %6.2f m/s^2\n",
+				       (double)ax, (double)ay, (double)az,
+				       (double)mag);
+			}
+		}
+
+		if (gpio_pin_get_dt(&button) > 0) {
+			held_ms += SAMPLE_PERIOD_MS;
+			if (armed && held_ms >= LONG_PRESS_MS) {
+				power_off();
+			}
+		} else {
+			armed = true;
+			held_ms = 0;
+		}
+
+		print_banner_on_connect();
+		check_console_command();
+		k_msleep(SAMPLE_PERIOD_MS);
+	}
+	return 0;
+}
